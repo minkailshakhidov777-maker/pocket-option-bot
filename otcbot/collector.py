@@ -28,7 +28,13 @@ from .live import choose_mode, describe_mode
 from .quality import DelayTracker, build_snapshot
 from .quota import QuotaManager
 from .signals import Signal, SignalConfig, SignalEngine
-from .otcharts import OtChartsClient, OtChartsError, OtChartsPlanError, OtChartsRateLimitError
+from .otcharts import (
+    OtChartsClient,
+    OtChartsError,
+    OtChartsPlanError,
+    OtChartsRateLimitError,
+    OtChartsSuspendedError,
+)
 from .storage import Storage
 
 log = logging.getLogger(__name__)
@@ -131,6 +137,20 @@ class Collector:
                             await self._poll_once(client, symbol, tf)
                     await self.storage.record_health("collector", "ok", detail={"mode": "poll"})
                     await self.storage.set_meta("last_poll_ts", str(time.time()))
+            except OtChartsSuspendedError as exc:
+                # Тариф без доступа к API (free tier на паузе или план не активен).
+                # Не долбим эндпоинт: ждём час и пробуем снова.
+                self.errors += 1
+                await self.storage.bump_counter("errors")
+                log.warning(
+                    "доступ к API закрыт тарифом (%s) - пауза 3600s, данные не обновляются",
+                    exc,
+                )
+                await self.storage.record_health(
+                    "collector", "warn", detail={"suspended": True, "reason": str(exc)[:200]}
+                )
+                await self._sleep(3600.0)
+                continue
             except OtChartsRateLimitError as exc:
                 self.errors += 1
                 await self.storage.bump_counter("errors")

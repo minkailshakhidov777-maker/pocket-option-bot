@@ -48,6 +48,10 @@ class OtChartsRateLimitError(OtChartsError):
         self.retry_after = retry_after
 
 
+class OtChartsSuspendedError(OtChartsError):
+    """402 - the plan does not include API access right now (free tier paused, plan not active)."""
+
+
 class OtChartsPlanError(OtChartsError):
     """400/403 - the current plan does not open the requested feature."""
 
@@ -195,6 +199,8 @@ class OtChartsClient:
             raise OtChartsRateLimitError(f"rate limited 429 from {resp.url}: {snippet}", retry_after_val)
         if status == 400:
             raise OtChartsPlanError(f"bad request 400 from {resp.url}: {snippet}")
+        if status == 402:
+            raise OtChartsSuspendedError(f"HTTP 402 from {resp.url}: {snippet}")
         raise OtChartsError(f"HTTP {status} from {resp.url}: {snippet}")
 
     # -- REST -------------------------------------------------------------
