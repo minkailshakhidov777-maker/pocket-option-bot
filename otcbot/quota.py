@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +25,13 @@ log = logging.getLogger(__name__)
 
 WARN_RATIO = 0.8
 FREE_MONTHLY_LIMIT = 200
+
+#: Дневной лимит OTCFeed Free (запросов в сутки).
+OTCFEED_DAILY_LIMIT = 2000
+#: Лимит OTCFeed Free (запросов в минуту).
+OTCFEED_MINUTE_LIMIT = 60
+#: Доля дневного лимита, на которой опрос ставится на паузу.
+OTCFEED_PAUSE_RATIO = 0.9
 
 
 @dataclass
@@ -166,3 +175,129 @@ class QuotaManager:
             return 0.0
         cycles = 30 * 86400 / poll_interval_sec
         return cycles * symbols * requests_per_cycle
+
+
+class DailyQuota:
+    """Дневной (и минутный) лимит запросов OTCFeed Free.
+
+    У OTCFeed нет публичного счётчика расхода, поэтому считаем запросы сами
+    и сохраняем их в базе: при перезапуске бота счётчик не сбрасывается.
+
+    * ``daily_limit`` - 2000 запросов в сутки (Free), сброс в полночь локального времени;
+    * ``pause_ratio`` - 0.9: на 90% лимита опрос ставится на паузу;
+    * ``minute_limit`` - 60 запросов в минуту.
+    """
+
+    def __init__(
+        self,
+        storage,
+        daily_limit: int = OTCFEED_DAILY_LIMIT,
+        pause_ratio: float = OTCFEED_PAUSE_RATIO,
+        minute_limit: int = OTCFEED_MINUTE_LIMIT,
+    ) -> None:
+        self.storage = storage
+        self.daily_limit = int(daily_limit)
+        self.pause_ratio = float(pause_ratio)
+        self.minute_limit = int(minute_limit)
+        self.used = 0
+        self.day: str | None = None
+        self._minute: list[float] = []
+
+    # -- учёт -------------------------------------------------------------
+    @staticmethod
+    def _today(now: float | None = None) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(now if now is not None else time.time()))
+
+    def rollover(self, now: float | None = None) -> None:
+        """Сбросить счётчик, если сменились сутки."""
+        today = self._today(now)
+        if self.day != today:
+            self.day = today
+            self.used = 0
+
+    def note_request(self, count: int = 1, now: float | None = None) -> None:
+        """Учесть выполненные запросы."""
+        self.rollover(now)
+        self.used += int(count)
+        stamp = now if now is not None else time.time()
+        self._minute.append(stamp)
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.daily_limit - self.used)
+
+    @property
+    def percent(self) -> float:
+        if not self.daily_limit:
+            return 0.0
+        return self.used / self.daily_limit
+
+    def minute_used(self, now: float | None = None) -> int:
+        stamp = now if now is not None else time.time()
+        return len([t for t in self._minute if stamp - t < 60])
+
+    # -- проверки ---------------------------------------------------------
+    def check(self, now: float | None = None) -> tuple[bool, str]:
+        """Нужно ли ставить опрос на паузу. Возвращает (пауза, пояснение)."""
+        self.rollover(now)
+        if not self.daily_limit:
+            return False, ""
+        if self.percent >= self.pause_ratio:
+            return True, (
+                f"дневной лимит OTCFeed израсходован на {self.percent * 100:.0f}% "
+                f"({self.used} из {self.daily_limit} запросов) - опрос приостановлен "
+                f"до следующих суток (порог {self.pause_ratio * 100:.0f}%)"
+            )
+        if self.percent >= 0.5:
+            return False, (
+                f"дневной лимит OTCFeed израсходован на {self.percent * 100:.0f}% "
+                f"({self.used} из {self.daily_limit}) - экономим запросы"
+            )
+        return False, ""
+
+    # -- ожидание ---------------------------------------------------------
+    async def acquire(self) -> None:
+        """Дождаться свободного слота в минутном лимите и учесть запрос."""
+        while True:
+            now = time.time()
+            self._minute = [t for t in self._minute if now - t < 60]
+            if self.minute_limit <= 0 or len(self._minute) < self.minute_limit:
+                self.note_request(1, now)
+                await self._persist()
+                return
+            await asyncio.sleep(1.0)
+
+    # -- база -------------------------------------------------------------
+    async def _persist(self) -> None:
+        try:
+            await self.storage.set_meta("otcfeed_quota_day", self.day or self._today())
+            await self.storage.set_meta("otcfeed_quota_used", str(self.used))
+        except Exception as exc:  # noqa: BLE001 - счётчик не должен ронять опрос
+            log.warning("не удалось сохранить счётчик квоты OTCFeed: %s", exc)
+
+    async def restore(self, now: float | None = None) -> int:
+        """Восстановить счётчик из базы (если сутки те же)."""
+        self.rollover(now)
+        try:
+            day = await self.storage.get_meta("otcfeed_quota_day")
+            used = await self.storage.get_meta("otcfeed_quota_used")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("не удалось прочитать счётчик квоты OTCFeed: %s", exc)
+            return self.used
+        if day == self.day and used is not None:
+            try:
+                self.used = int(used)
+            except (TypeError, ValueError):
+                self.used = 0
+        return self.used
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "day": self.day,
+            "used": self.used,
+            "limit": self.daily_limit,
+            "remaining": self.remaining,
+            "percent": round(self.percent, 4),
+            "minute_used": self.minute_used(),
+            "minute_limit": self.minute_limit,
+        }

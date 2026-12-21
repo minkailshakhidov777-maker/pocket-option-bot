@@ -23,10 +23,12 @@ from typing import Any
 
 from .backfill import backfill
 from .candles import CandleAggregator, pseudo_ticks_from_bars
-from .config import Config, db_path, load_config
+from .config import PROVIDER_OTCFEED, Config, db_path, load_config
+from .errors import ProviderError
 from .live import PLAN_FREE, choose_mode, detect_plan, describe_mode
 from .quality import DelayTracker, build_snapshot
-from .quota import QuotaManager
+from .providers import Provider, build_provider
+from .quota import DailyQuota, QuotaManager
 from .signals import Signal, SignalConfig, SignalEngine
 from .otcharts import (
     OtChartsClient,
@@ -35,6 +37,7 @@ from .otcharts import (
     OtChartsRateLimitError,
     OtChartsSuspendedError,
 )
+from .otcfeed import OtcfeedError, OtcfeedRateLimitError
 from .storage import Storage
 
 log = logging.getLogger(__name__)
@@ -59,10 +62,19 @@ class Collector:
             min_score=cfg.min_score,
             min_confirmations=cfg.min_confirmations,
             expiry_bars=cfg.expiry_bars,
-            poll_interval_sec=cfg.poll_interval_sec,
+            poll_interval_sec=cfg.poll_interval,
+            max_data_age_sec=cfg.signal_max_data_age_sec,
         )
         poll_tfs = cfg.poll_timeframes or [min(cfg.timeframes)]
         self.poll_agg = CandleAggregator([tf for tf in cfg.timeframes if tf not in poll_tfs])
+        # Провайдер котировок: OTCharts (по умолчанию) или OTCFeed.
+        self.provider: Provider = build_provider(cfg)
+        self.is_otcfeed = cfg.provider == PROVIDER_OTCFEED
+        # Источники данных в базе: у OTCFeed свои, чтобы честно отличать
+        # задержанные данные от живых.
+        self.poll_source = "otcfeed_poll" if self.is_otcfeed else "otcharts_rest"
+        self.own_source = "own_otcfeed_poll" if self.is_otcfeed else "own_poll"
+        self.tick_source = "otcfeed_poll" if self.is_otcfeed else "poll_rest"
 
     # -- helpers ----------------------------------------------------------
     def stop(self) -> None:
@@ -88,53 +100,79 @@ class Collector:
         poll_tfs = cfg.poll_timeframes or [min(cfg.timeframes)]
         quota = QuotaManager(self.storage, cfg.quota_warn_ratio)
         await quota.restore()
+        daily: DailyQuota | None = None
+        if self.is_otcfeed:
+            # OTCFeed Free: 2000 запросов в сутки, 60 в минуту. Счётчика у
+            # провайдера нет - считаем сами и останавливаемся на 90%.
+            daily = DailyQuota(self.storage, cfg.otcfeed_daily_limit)
+            await daily.restore()
         # Расход квоты: 1 запрос на цикл (M1) + редкая проверка /v1/usage.
-        cycles_per_month = 30 * 86400 / max(1, cfg.poll_interval_sec)
+        cycles_per_month = 30 * 86400 / max(1, cfg.poll_interval)
         usage_checks = 30 * 86400 / max(1, cfg.usage_check_interval_sec)
         per_cycle = len(poll_tfs) * len(cfg.symbols)
         log.info(
-            "poll mode: %d symbol(s), базовый ТФ %s, интервал %ds, %d запрос(ов) на цикл, "
-            "проверка квоты раз в %ds -> ~%.0f запросов данных + ~%.0f проверок usage = ~%.0f "
-            "запросов в месяц при квоте 200 (Free)",
+            "poll mode: провайдер %s, %d symbol(s), базовый ТФ %s, интервал %ds, "
+            "%d запрос(ов) на цикл, проверка квоты раз в %ds",
+            cfg.provider,
             len(cfg.symbols),
             poll_tfs,
-            cfg.poll_interval_sec,
+            cfg.poll_interval,
             per_cycle,
             cfg.usage_check_interval_sec,
-            cycles_per_month * per_cycle,
-            usage_checks,
-            cycles_per_month * per_cycle + usage_checks,
         )
-        if cycles_per_month * per_cycle + usage_checks > 200:
+        if self.is_otcfeed:
             log.warning(
-                "расчётный расход квоты выше 200 запросов в месяц - поднимите POLL_INTERVAL_SEC "
-                "или увеличьте USAGE_CHECK_INTERVAL_SEC"
+                "OTCFeed: данные с задержкой %d мин, дневной лимит %d запросов "
+                "(пауза на %d%%), поток live недоступен на бесплатном тарифе",
+                cfg.data_delay_min,
+                cfg.otcfeed_daily_limit,
+                90,
             )
+        else:
+            log.info(
+                "расчётный расход: ~%.0f запросов данных + ~%.0f проверок usage = ~%.0f "
+                "запросов в месяц при квоте 200 (Free)",
+                cycles_per_month * per_cycle,
+                usage_checks,
+                cycles_per_month * per_cycle + usage_checks,
+            )
+            if cycles_per_month * per_cycle + usage_checks > 200:
+                log.warning(
+                    "расчётный расход квоты выше 200 запросов в месяц - поднимите POLL_INTERVAL_SEC "
+                    "или увеличьте USAGE_CHECK_INTERVAL_SEC"
+                )
         delay = 1.0
         last_usage_check = 0.0
         while not self._stop.is_set():
             try:
-                async with OtChartsClient(
-                    cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
-                ) as client:
+                async with self.provider as provider:
                     delay = 1.0
                     # Проверка квоты - не чаще одного раза за окно: сам /v1/usage
                     # может стоить запрос, поэтому перед каждым REST-запросом его не дёргаем.
                     now = time.time()
                     if now - last_usage_check >= cfg.usage_check_interval_sec:
-                        await quota.refresh(client)
+                        await quota.refresh(provider)
                         last_usage_check = now
                     paused, note = quota.check()
                     if paused:
                         log.warning("%s - опрос пропускается, ждём следующего окна", note)
                         await self.storage.record_health("quota", "warn", detail=quota.state.as_dict())
-                        await self._sleep(cfg.poll_interval_sec)
+                        await self._sleep(cfg.poll_interval)
                         continue
+                    if daily is not None:
+                        paused, note = daily.check()
+                        if paused:
+                            log.warning("%s - опрос пропускается", note)
+                            await self.storage.record_health("quota", "warn", detail=daily.as_dict())
+                            await self._sleep(cfg.poll_interval)
+                            continue
                     if note:
                         log.info("%s", note)
                     for symbol in cfg.symbols:
                         for tf in poll_tfs:
-                            await self._poll_once(client, symbol, tf)
+                            if daily is not None:
+                                await daily.acquire()
+                            await self._poll_once(provider, symbol, tf)
                     await self.storage.record_health("collector", "ok", detail={"mode": "poll"})
                     await self.storage.set_meta("last_poll_ts", str(time.time()))
                     await self.storage.clear_meta("api_suspended_at")
@@ -153,7 +191,7 @@ class Collector:
                 await self.storage.set_meta("api_suspended_at", str(time.time()))
                 await self._sleep(3600.0)
                 continue
-            except OtChartsRateLimitError as exc:
+            except (OtChartsRateLimitError, OtcfeedRateLimitError) as exc:
                 self.errors += 1
                 await self.storage.bump_counter("errors")
                 wait = exc.retry_after if exc.retry_after is not None else 60.0
@@ -161,14 +199,14 @@ class Collector:
                 await self.storage.record_health("collector", "warn", detail={"retry_after": wait})
                 await self._sleep(wait)
                 continue
-            except OtChartsError as exc:
+            except (OtChartsError, OtcfeedError, ProviderError) as exc:
                 self.errors += 1
                 await self.storage.bump_counter("errors")
                 delay = min(cfg.backoff_max, delay * 2) + random.uniform(0, 1)
                 log.warning("poll error, retry in %.1fs: %s", delay, exc)
                 await self._sleep(delay)
                 continue
-            await self._sleep(cfg.poll_interval_sec)
+            await self._sleep(cfg.poll_interval)
 
     async def _warmup_history(self) -> None:
         """Прогреть базу историей перед живым потоком.
@@ -182,32 +220,31 @@ class Collector:
             return
         base_tf = min(cfg.timeframes) if cfg.timeframes else 60
         try:
-            async with OtChartsClient(
-                cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
-            ) as client:
+            async with self.provider as provider:
                 for symbol in cfg.symbols:
                     try:
-                        await self._poll_once(client, symbol, base_tf)
-                    except OtChartsError as exc:
+                        await self._poll_once(provider, symbol, base_tf)
+                    except (OtChartsError, OtcfeedError) as exc:
                         log.warning("прогрев истории не удался для %s: %s", symbol, exc)
-        except OtChartsError as exc:
+        except (OtChartsError, OtcfeedError) as exc:
             log.warning("прогрев истории пропущен: %s", exc)
         await self.storage.set_meta("warmed_up_at", str(time.time()))
 
-    async def _poll_once(self, client: OtChartsClient, symbol: str, tf: int) -> None:
+    async def _poll_once(self, provider: Provider, symbol: str, tf: int) -> None:
         """Один запрос: забираем максимум баров базового ТФ одним запросом."""
         cfg = self.cfg
         try:
-            payload = await client.fetch_candles(
-                symbol, tf=tf, limit=cfg.poll_limit, venue=cfg.venue
-            )
+            payload = await provider.candles(symbol, tf=tf, limit=cfg.poll_limit)
         except OtChartsPlanError as exc:
             log.warning("запрос с limit=%d отклонён (%s) - повтор с limit=300", cfg.poll_limit, exc)
-            payload = await client.fetch_candles(symbol, tf=tf, limit=300, venue=cfg.venue)
+            payload = await provider.candles(symbol, tf=tf, limit=300)
         now = time.time()
         bars = payload.get("candles", []) or []
+        # Формирующийся бар (complete=false у OTCFeed) не сохраняем: он ещё
+        # может измениться, а нам нужны только закрытые бары.
+        closed_bars = [bar for bar in bars if bar.get("complete", True)]
         rows = []
-        for bar in bars:
+        for bar in closed_bars:
             rows.append(
                 {
                     "symbol": symbol,
@@ -220,29 +257,29 @@ class Collector:
                     "volume": float(bar.get("volume") or 0.0),
                     "tick_count": 0,
                     "closed": 1,
-                    "source": "otcharts_rest",
+                    "source": self.poll_source,
                     "received_at": now,
                 }
             )
         await self.storage.upsert_candles(rows)
-        if bars and self.poll_agg.timeframes:
+        if closed_bars and self.poll_agg.timeframes:
             # rebuild a tick-like series from the polled base bars and aggregate
             # it with our own logic for the remaining timeframes
-            for ts, price in pseudo_ticks_from_bars(bars):
+            for ts, price in pseudo_ticks_from_bars(closed_bars):
                 result = self.poll_agg.add_tick(symbol, ts, price)
                 if result.closed_candles:
                     await self.storage.upsert_candles(
-                        [c.as_row("own_poll", now) for c in result.closed_candles]
+                        [c.as_row(self.own_source, now) for c in result.closed_candles]
                     )
                     await self.storage.bump_counter("own_candles", len(result.closed_candles))
-        if bars:
-            last = bars[-1]
+        if closed_bars:
+            last = closed_bars[-1]
             # A REST bar is not a tick. We store the close as a *poll* pseudo-tick
             # so that /price has something to show; source marks it clearly.
             await self.storage.insert_tick(
-                symbol, int(last["time"]), float(last["close"]), received_at=now, source="poll_rest"
+                symbol, int(last["time"]), float(last["close"]), received_at=now, source=self.tick_source
             )
-            await self.storage.bump_counter("poll_bars", len(bars))
+            await self.storage.bump_counter("poll_bars", len(closed_bars))
             self.tracker.add(now, int(last["time"]))
         gaps = payload.get("gaps", {}) or {}
         if gaps.get("missingBars"):
@@ -412,6 +449,17 @@ class Collector:
             # явный выбор пользователя (MODE=sse) - уважаем
             return "sse"
 
+        if cfg.provider == PROVIDER_OTCFEED:
+            # На бесплатном тарифе OTCFeed живого потока нет (/v1/stream
+            # закрыт), поэтому работаем только REST-опросом.
+            log.info(
+                "провайдер OTCFeed: живой поток недоступен на бесплатном тарифе - режим poll "
+                "(данные с задержкой %d мин)",
+                cfg.data_delay_min,
+            )
+            await self.storage.set_meta("live_mode", cfg.live_mode)
+            return "poll"
+
         # Узнаём тариф: от него зависит, доступен ли живой поток.
         usage = None
         if cfg.has_api_key:
@@ -445,11 +493,17 @@ class Collector:
         await self.storage.set_meta("started_at", str(self.started_at))
         await self.storage.set_meta("mode", self.cfg.mode)
         await self.storage.set_meta("venue", self.cfg.venue)
+        await self.storage.set_meta("provider", self.cfg.provider)
+        await self.storage.set_meta("broker", self.cfg.broker)
         await self.storage.set_meta("symbols", ",".join(self.cfg.symbols))
         if self.cfg.offline:
+            key_name = (
+                "OTCFEED_API_KEY" if self.cfg.provider == PROVIDER_OTCFEED else "OTCHARTS_API_KEY"
+            )
             log.warning(
-                "OTCHARTS_API_KEY is not set - there is no live data to collect. "
-                "The collector stays idle until a key is provided (see README)."
+                "%s is not set - there is no live data to collect. "
+                "The collector stays idle until a key is provided (see README).",
+                key_name,
             )
             await self.storage.record_health("collector", "idle", detail={"reason": "no api key"})
             while not self._stop.is_set():

@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .errors import ProviderError
 from .otcharts import OtChartsClient, OtChartsError, OtChartsNotFoundError
 
 log = logging.getLogger(__name__)
@@ -113,5 +114,48 @@ async def backfill(
         before = oldest
         result.paged = True
         if len(bars) < min(limit, 1500):
+            break
+    return result
+
+
+async def backfill_provider(
+    provider,
+    storage,
+    symbol: str,
+    tf: int,
+    limit: int = 5000,
+    max_pages: int = 10,
+    source: str = "otcfeed_poll",
+) -> BackfillResult:
+    """Загрузить историю у провайдера (общий интерфейс).
+
+    Для OTCFeed история листается назад параметром ``to`` (Unix UTC),
+    максимум 5000 свечей за запрос.
+    """
+    result = BackfillResult(symbol=symbol, tf=tf)
+    to_ts: int | None = None
+    for _page in range(max_pages):
+        try:
+            payload = await provider.candles(symbol, tf=tf, limit=limit, to=to_ts)
+        except ProviderError as exc:
+            result.error = str(exc)
+            return result
+        bars = [b for b in (payload.get("candles") or []) if b.get("complete", True)]
+        result.pages += 1
+        result.fetched += len(bars)
+        rows = _rows_from_payload({"candles": bars}, symbol, tf, source)
+        if rows:
+            await storage.upsert_candles(rows)
+            result.stored += len(rows)
+            times = [r["time"] for r in rows]
+            result.oldest = min(times) if result.oldest is None else min(result.oldest, min(times))
+            result.newest = max(times) if result.newest is None else max(result.newest, max(times))
+        result.gaps = payload.get("gaps", {}) or {}
+        if not bars:
+            break
+        oldest = min(int(b["time"]) for b in bars)
+        to_ts = oldest
+        result.paged = True
+        if len(bars) < limit:
             break
     return result

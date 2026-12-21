@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from .config import Config
+from .config import PROVIDER_OTCFEED, Config
 from .signals import Signal, SignalConfig, SignalEngine
 from .storage import Storage
 
@@ -49,7 +49,8 @@ def _signal_config(cfg: Config, pair: str, base_tf: int) -> SignalConfig:
         min_score=cfg.min_score,
         min_confirmations=cfg.min_confirmations,
         expiry_bars=cfg.expiry_bars,
-        poll_interval_sec=cfg.poll_interval_sec,
+        poll_interval_sec=cfg.poll_interval,
+        max_data_age_sec=cfg.signal_max_data_age_sec,
     )
 
 
@@ -89,7 +90,7 @@ async def analyze_pair(
         last = base_bars[-1]
         outcome.last_bar_time = int(last["time"])
         outcome.data_age_sec = max(0.0, now - (int(last["time"]) + base_tf - cfg.utc_offset))
-        age_limit = max(cfg.poll_interval_sec * 2, base_tf * 4)
+        age_limit = cfg.signal_max_data_age_sec or max(cfg.poll_interval * 2, base_tf * 4)
         outcome.stale = outcome.data_age_sec > age_limit
 
     engine = SignalEngine(_signal_config(cfg, pair, base_tf))
@@ -98,7 +99,11 @@ async def analyze_pair(
         outcome.reasons = list(result.silence_reasons)
     else:
         signal = result.signal
-        signal.data_source = "sse" if cfg.mode == "sse" else "poll"
+        signal.data_source = (
+            "sse"
+            if cfg.mode == "sse"
+            else ("otcfeed_poll" if cfg.provider == PROVIDER_OTCFEED else "poll")
+        )
         if outcome.data_age_sec is not None:
             signal.data_age_sec = outcome.data_age_sec
         outcome.signal = signal
@@ -114,19 +119,27 @@ def next_step_text(outcome: AnalysisOutcome, cfg: Config) -> str:
         return outcome.next_step or (
             "Данных пока нет - дождитесь первого опроса или запустите сбор данных."
         )
+    delay_note = ""
+    if cfg.provider == PROVIDER_OTCFEED and cfg.data_delay_min:
+        delay_note = (
+            f" Источник: OTCFeed, данные с задержкой {cfg.data_delay_min} мин "
+            "(это не котировки реального времени)."
+        )
     if outcome.stale:
-        minutes = int(cfg.poll_interval_sec // 60)
+        minutes = int(cfg.poll_interval // 60)
         return (
             f"Данные устарели (старше {minutes} мин). "
             f"Следующий опрос примерно через {minutes} мин. "
-            "Для данных в реальном времени нужен тариф Lite."
+            "Для данных в реальном времени нужен тариф Lite.{delay_note}"
         )
     if outcome.signal is None:
         return (
             "Сейчас вход не подтверждён - ждите следующего закрытия бара "
-            "или попробуйте другой таймфрейм."
+            f"или попробуйте другой таймфрейм.{delay_note}"
         )
-    return "Решение за вами: бот не торгует и не гарантирует прибыль."
+    return (
+        "Решение за вами: бот не торгует и не гарантирует прибыль." + delay_note
+    )
 
 
 async def next_poll_minutes(storage: Storage, cfg: Config, now: float | None = None) -> int | None:
@@ -148,18 +161,21 @@ async def next_poll_minutes(storage: Storage, cfg: Config, now: float | None = N
 async def available_symbols(cfg: Config, storage: Storage | None = None) -> list[str]:
     """Список доступных OTC-инструментов.
 
-    Сначала пробуем живые данные OTCharts, при ошибке - список из конфигурации.
+    Сначала пробуем живые данные провайдера, при ошибке - список из конфигурации.
     """
     symbols: list[str] = []
     if cfg.has_api_key:
         try:
-            from .otcharts import OtChartsClient
+            if cfg.provider == PROVIDER_OTCFEED:
+                symbols = await _otcfeed_symbols(cfg)
+            else:
+                from .otcharts import OtChartsClient
 
-            async with OtChartsClient(
-                cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
-            ) as client:
-                payload = await client.fetch_symbols(cfg.venue)
-            symbols = parse_symbols(payload)
+                async with OtChartsClient(
+                    cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
+                ) as client:
+                    payload = await client.fetch_symbols(cfg.venue)
+                symbols = parse_symbols(payload)
         except Exception as exc:  # noqa: BLE001 - сеть/ключ не должны ломать меню
             log.warning("не удалось получить список инструментов: %s", exc)
     if not symbols:
@@ -167,6 +183,37 @@ async def available_symbols(cfg: Config, storage: Storage | None = None) -> list
     if not symbols:
         symbols = ["EURUSD_otc"]
     return symbols
+
+
+async def _otcfeed_symbols(cfg: Config) -> list[str]:
+    """OTC-инструменты выбранной книги (pocketoption / quotex).
+
+    В OTCFeed PO-книга помечена префиксом ``po.``, Quotex - без него.
+    Внутренние id остаются как раньше: ``EURUSD_otc``.
+    """
+    from .otcfeed import OtcfeedClient
+
+    out: list[str] = []
+    async with OtcfeedClient(
+        cfg.otcfeed_api_key, base_url=cfg.otcfeed_base_url, timeout=cfg.request_timeout
+    ) as client:
+        items = await client.fetch_symbols()
+    for item in items:
+        remote = str(item.get("symbol") or "")
+        if not remote:
+            continue
+        is_po = remote.startswith("po.")
+        if cfg.broker == "pocketoption" and not is_po:
+            continue
+        if cfg.broker == "quotex" and is_po:
+            continue
+        internal = remote[3:] if is_po else remote
+        if not internal.endswith("_otc"):
+            # реальные forex-пары внутри книги PO нам не нужны
+            continue
+        if internal not in out:
+            out.append(internal)
+    return out
 
 
 def parse_symbols(payload: Any) -> list[str]:

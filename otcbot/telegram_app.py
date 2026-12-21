@@ -22,8 +22,9 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from .analysis import analyze_pair, available_symbols, next_poll_minutes
 from .candles import tf_label
-from .config import Config, db_path, load_config
+from .config import PROVIDER_OTCFEED, Config, db_path, load_config
 from .otcharts import OtChartsClient, OtChartsError
+from .providers import build_provider
 from .outcomes import resolve_outcomes
 from .preflight import run_preflight_async
 from .quality import build_snapshot
@@ -115,8 +116,9 @@ class BotContext:
 
 
 async def _usage_provider(cfg: Config) -> dict:
-    async with OtChartsClient(cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout) as client:
-        return await client.fetch_usage()
+    provider = build_provider(cfg)
+    async with provider as client:
+        return await provider.fetch_usage()
 
 
 # -- text rendering ------------------------------------------------------
@@ -127,6 +129,15 @@ def render_status(ctx: BotContext | None, snap) -> str:
         f"mode: {snap.mode}   venue: {snap.venue}   symbols: {', '.join(snap.symbols)}",
         f"collector online: {'yes' if snap.online else 'no'}",
     ]
+    provider_name = getattr(snap, "provider", None) or "otcharts"
+    if provider_name == PROVIDER_OTCFEED:
+        delay_min = int(getattr(snap, "data_delay_min", 15) or 15)
+        lines.append(
+            f"provider: {provider_name}   broker: {getattr(snap, 'broker', '?')}   "
+            f"data delay: {delay_min} min (delayed data, not real-time quotes)"
+        )
+    else:
+        lines.append(f"provider: {provider_name}")
     if snap.last_tick_price is not None:
         lines.append(f"last tick: {snap.last_tick_price} (bar time {snap.last_tick_time}, age {snap.age_sec:.1f}s)")
     else:

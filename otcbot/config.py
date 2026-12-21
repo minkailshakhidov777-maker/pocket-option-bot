@@ -30,6 +30,27 @@ USER_AGENT = (
     "pocket-otc-bot/0.1 (OTCharts API client; +https://github.com/otcharts/otcharts-python)"
 )
 
+# --- провайдеры котировок -------------------------------------------------
+PROVIDER_OTCHARTS = "otcharts"
+PROVIDER_OTCFEED = "otcfeed"
+PROVIDERS = (PROVIDER_OTCHARTS, PROVIDER_OTCFEED)
+
+BROKER_POCKETOPTION = "pocketoption"
+BROKER_QUOTEX = "quotex"
+BROKERS = (BROKER_POCKETOPTION, BROKER_QUOTEX)
+
+#: База OTCFeed.
+OTCFEED_BASE_URL = "https://otcfeed.com"
+
+#: Задержка данных OTCFeed на бесплатном тарифе (минуты).
+DEFAULT_DATA_DELAY_MIN = 15
+
+#: Интервал опроса OTCFeed: чаще 5 минут бессмысленно (данные с задержкой).
+DEFAULT_OTCFEED_POLL_INTERVAL_SEC = 300
+
+#: Дневной лимит запросов OTCFeed Free.
+DEFAULT_OTCFEED_DAILY_LIMIT = 2000
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
@@ -85,6 +106,15 @@ class Config:
     # проверка /v1/usage - раз в сутки (30 проверок в месяц)
     usage_check_interval_sec: int = 86400
     base_url: str = "https://otcharts.com"
+    # --- провайдер котировок ---
+    provider: str = PROVIDER_OTCHARTS
+    broker: str = BROKER_POCKETOPTION
+    otcfeed_api_key: str | None = None
+    otcfeed_base_url: str = OTCFEED_BASE_URL
+    otcfeed_poll_interval_sec: int = DEFAULT_OTCFEED_POLL_INTERVAL_SEC
+    otcfeed_daily_limit: int = DEFAULT_OTCFEED_DAILY_LIMIT
+    # задержка данных провайдера в минутах (OTCFeed Free = 15)
+    data_delay_min: int = DEFAULT_DATA_DELAY_MIN
     utc_offset: int = OTC_UTC_OFFSET
     request_timeout: float = 20.0
     stream_timeout: float = 90.0
@@ -101,14 +131,57 @@ class Config:
     min_confirmations: int = 4
     expiry_bars: int = 3
 
+    def __post_init__(self) -> None:
+        # OTCFeed отдаёт время в настоящем UTC (без смещения часов брокера),
+        # поэтому смещение обнуляем - иначе задержка считалась бы неверно.
+        if self.provider == PROVIDER_OTCFEED and self.utc_offset == OTC_UTC_OFFSET:
+            self.utc_offset = 0
+
+    @property
+    def active_api_key(self) -> str | None:
+        """Ключ активного провайдера."""
+        if self.provider == PROVIDER_OTCFEED:
+            return self.otcfeed_api_key
+        return self.api_key
+
     @property
     def has_api_key(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.active_api_key)
 
     @property
     def offline(self) -> bool:
         """True when no live data can be fetched (no API key)."""
         return not self.has_api_key
+
+    @property
+    def poll_interval(self) -> int:
+        """Интервал опроса активного провайдера (в секундах)."""
+        if self.provider == PROVIDER_OTCFEED:
+            return max(1, int(self.otcfeed_poll_interval_sec))
+        return max(1, int(self.poll_interval_sec))
+
+    @property
+    def stale_threshold_sec(self) -> float:
+        """Порог «данные устарели».
+
+        Для OTCFeed данные отстают на 15 минут, поэтому порог должен быть
+        больше задержки, иначе бот считал бы свежие данные устаревшими.
+        """
+        if self.provider == PROVIDER_OTCFEED:
+            return max(float(self.stale_after_sec), float(self.data_delay_min) * 60.0 + 120.0)
+        return float(self.stale_after_sec)
+
+    @property
+    def signal_max_data_age_sec(self) -> int | None:
+        """Порог возраста данных для сигнального ядра (None - по умолчанию)."""
+        if self.provider != PROVIDER_OTCFEED:
+            return None
+        return int(self.data_delay_min) * 60 + 2 * self.poll_interval + 120
+
+    @property
+    def delayed(self) -> bool:
+        """Есть ли у провайдера задержка данных."""
+        return self.provider == PROVIDER_OTCFEED and self.data_delay_min > 0
 
     def to_utc(self, broker_ts: int) -> int:
         """Convert a broker-clock timestamp (otc book) to real UTC seconds."""
@@ -133,6 +206,12 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     live_mode = (os.getenv("LIVE_MODE") or "auto").strip().lower()
     if live_mode not in ("auto", "free", "lite"):
         live_mode = "auto"
+    provider = (os.getenv("PROVIDER") or PROVIDER_OTCHARTS).strip().lower()
+    if provider not in PROVIDERS:
+        provider = PROVIDER_OTCHARTS
+    broker = (os.getenv("BROKER") or BROKER_POCKETOPTION).strip().lower()
+    if broker not in BROKERS:
+        broker = BROKER_POCKETOPTION
     tfs = _env_list("TF", [str(t) for t in DEFAULT_TIMEFRAMES])
     timeframes = []
     for item in tfs:
@@ -158,6 +237,15 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         quota_warn_ratio=_env_float("QUOTA_WARN_RATIO", 0.8),
         usage_check_interval_sec=_env_int("USAGE_CHECK_INTERVAL_SEC", 86400),
         base_url=os.getenv("OTCHARTS_BASE_URL") or "https://otcharts.com",
+        provider=provider,
+        broker=broker,
+        otcfeed_api_key=os.getenv("OTCFEED_API_KEY") or None,
+        otcfeed_base_url=os.getenv("OTCFEED_BASE_URL") or OTCFEED_BASE_URL,
+        otcfeed_poll_interval_sec=_env_int(
+            "OTCFEED_POLL_INTERVAL_SEC", DEFAULT_OTCFEED_POLL_INTERVAL_SEC
+        ),
+        otcfeed_daily_limit=_env_int("OTCFEED_DAILY_LIMIT", DEFAULT_OTCFEED_DAILY_LIMIT),
+        data_delay_min=_env_int("DATA_DELAY_MIN", DEFAULT_DATA_DELAY_MIN),
         request_timeout=_env_float("REQUEST_TIMEOUT", 20.0),
         stale_after_sec=_env_int("STALE_AFTER_SEC", 60),
         tick_retention_days=_env_int("TICK_RETENTION_DAYS", 7),

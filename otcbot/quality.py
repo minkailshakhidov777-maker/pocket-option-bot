@@ -131,6 +131,9 @@ class HealthSnapshot:
     counters: dict[str, float] = field(default_factory=dict)
     db_counts: dict[str, int] = field(default_factory=dict)
     note: str | None = None
+    provider: str = "otcharts"
+    broker: str = "pocketoption"
+    data_delay_min: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         data = {
@@ -154,6 +157,9 @@ class HealthSnapshot:
             "counters": self.counters,
             "db_counts": self.db_counts,
             "note": self.note,
+            "provider": self.provider,
+            "broker": self.broker,
+            "data_delay_min": self.data_delay_min,
         }
         return data
 
@@ -185,6 +191,9 @@ async def build_snapshot(
         db_counts=await storage.counts(),
         uptime_sec=(now - started_at) if started_at else None,
     )
+    snap.provider = cfg.provider
+    snap.broker = cfg.broker
+    snap.data_delay_min = int(cfg.data_delay_min) if cfg.provider == "otcfeed" else 0
     if tracker is not None:
         snap.delay = tracker.stats
         snap.rtt_estimate = tracker.rtt_estimate
@@ -193,7 +202,7 @@ async def build_snapshot(
         snap.last_tick_received_at = float(last["received_at"])
         snap.last_tick_price = float(last["price"])
         snap.age_sec = now - float(last["received_at"])
-        snap.stale = is_stale(int(last["time"]), now, cfg.utc_offset, cfg.stale_after_sec)
+        snap.stale = is_stale(int(last["time"]), now, cfg.utc_offset, cfg.stale_threshold_sec)
     else:
         snap.stale = True
         snap.age_sec = None

@@ -14,8 +14,9 @@ import httpx
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs carry the bot token
 
-from .config import Config, db_path, load_config
+from .config import PROVIDER_OTCFEED, Config, db_path, load_config
 from .otcharts import OtChartsClient, OtChartsError
+from .providers import resolve_symbol
 
 
 def mask(value: str | None) -> str:
@@ -73,6 +74,29 @@ async def _check_telegram(token: str | None) -> tuple[bool, str]:
         return False, f"cannot reach Telegram: {type(exc).__name__}"
 
 
+async def _check_otcfeed(cfg: Config) -> tuple[bool, str]:
+    if not cfg.otcfeed_api_key:
+        return False, "OTCFEED_API_KEY is not set"
+    try:
+        from .otcfeed import OtcfeedClient
+
+        async with OtcfeedClient(
+            cfg.otcfeed_api_key, base_url=cfg.otcfeed_base_url, timeout=cfg.request_timeout
+        ) as client:
+            symbols = await client.fetch_symbols()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"cannot reach OTCFeed: {type(exc).__name__}: {exc}"
+    names = [s.get("symbol") for s in symbols if isinstance(s, dict)]
+    detail = f"plan=free, delay={cfg.data_delay_min} min, symbols={len(names)}"
+    if cfg.provider == PROVIDER_OTCFEED:
+        remote = resolve_symbol(PROVIDER_OTCFEED, cfg.broker, cfg.symbols[0]) if cfg.symbols else ""
+        if remote and names and remote not in names:
+            detail += f" | symbol {remote} not in OTCFeed list"
+            return False, detail
+        detail += f" | symbol ok: {remote}"
+    return True, detail
+
+
 async def _check_otcharts(cfg: Config) -> tuple[bool, str]:
     if not cfg.api_key:
         return False, "OTCHARTS_API_KEY is not set"
@@ -101,7 +125,11 @@ async def _check_otcharts(cfg: Config) -> tuple[bool, str]:
 def run_preflight(cfg: Config | None = None) -> Report:
     cfg = cfg or load_config()
     report = Report()
-    report.add("OTCHARTS_API_KEY present", bool(cfg.api_key), mask(cfg.api_key))
+    if cfg.provider == PROVIDER_OTCFEED:
+        report.add("OTCFEED_API_KEY present", bool(cfg.otcfeed_api_key), mask(cfg.otcfeed_api_key))
+    else:
+        report.add("OTCHARTS_API_KEY present", bool(cfg.api_key), mask(cfg.api_key))
+    report.add("PROVIDER", True, f"{cfg.provider} (broker={cfg.broker})")
     report.add("TELEGRAM_BOT_TOKEN present", bool(cfg.telegram_token), mask(cfg.telegram_token))
     report.add("MODE", True, cfg.mode + (" (SSE needs the paid Lite plan)" if cfg.mode == "sse" else ""))
     report.add("SYMBOL", True, ", ".join(cfg.symbols))
@@ -117,6 +145,14 @@ async def run_preflight_async(cfg: Config | None = None) -> Report:
     report = run_preflight(cfg)
     tg_ok, tg_detail = await _check_telegram(cfg.telegram_token)
     report.add("Telegram token works", tg_ok, tg_detail)
-    api_ok, api_detail = await _check_otcharts(cfg)
-    report.add("OTCharts key works", api_ok, api_detail)
+    api_ok, api_detail = (
+        await _check_otcfeed(cfg)
+        if cfg.provider == PROVIDER_OTCFEED
+        else await _check_otcharts(cfg)
+    )
+    report.add(
+        "OTCFeed key works" if cfg.provider == PROVIDER_OTCFEED else "OTCharts key works",
+        api_ok,
+        api_detail,
+    )
     return report

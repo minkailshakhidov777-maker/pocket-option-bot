@@ -14,11 +14,12 @@ import logging
 import sys
 import time
 
-from .backfill import backfill
+from .backfill import backfill, backfill_provider
 from .backtest import BacktestParams, run_backtest_from_db
 from .collector import Collector
-from .config import db_path, load_config
+from .config import PROVIDER_OTCFEED, db_path, load_config
 from .otcharts import OtChartsClient, OtChartsError
+from .providers import build_provider
 from .payout import NO_PAYOUT_TEXT, breakeven_winrate
 from .preflight import run_preflight_async
 from .signals import SignalConfig, SignalEngine
@@ -48,7 +49,8 @@ async def cmd_collector(args: argparse.Namespace) -> int:
             "refuses /v1/stream and the collector falls back to REST polling."
         )
     if cfg.offline:
-        logging.warning("OTCHARTS_API_KEY is not set - the collector will run in offline/dry mode.")
+        key_name = "OTCFEED_API_KEY" if cfg.provider == PROVIDER_OTCFEED else "OTCHARTS_API_KEY"
+        logging.warning("%s is not set - the collector will run in offline/dry mode.", key_name)
     try:
         await collector.run()
     except KeyboardInterrupt:
@@ -109,19 +111,36 @@ async def cmd_backfill(args: argparse.Namespace) -> int:
     storage = Storage(db_path(cfg))
     await storage.connect()
     try:
-        async with OtChartsClient(cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout) as client:
-            for tf in [int(t) for t in args.tf.split(",") if t.strip()]:
-                result = await backfill(
-                    client,
-                    storage,
-                    symbol=symbol,
-                    tf=tf,
-                    venue=cfg.venue,
-                    limit=args.limit,
-                    max_pages=args.pages,
-                    allow_paging=not args.no_paging,
-                )
-                print(result.as_dict())
+        if cfg.provider == PROVIDER_OTCFEED:
+            provider = build_provider(cfg)
+            async with provider:
+                for tf in [int(t) for t in args.tf.split(",") if t.strip()]:
+                    result = await backfill_provider(
+                        provider,
+                        storage,
+                        symbol=symbol,
+                        tf=tf,
+                        limit=min(args.limit, 5000),
+                        max_pages=args.pages,
+                        source="otcfeed_poll",
+                    )
+                    print(result.as_dict())
+        else:
+            async with OtChartsClient(
+                cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
+            ) as client:
+                for tf in [int(t) for t in args.tf.split(",") if t.strip()]:
+                    result = await backfill(
+                        client,
+                        storage,
+                        symbol=symbol,
+                        tf=tf,
+                        venue=cfg.venue,
+                        limit=args.limit,
+                        max_pages=args.pages,
+                        allow_paging=not args.no_paging,
+                    )
+                    print(result.as_dict())
     except OtChartsError as exc:
         print(f"error: {exc}")
         return 1

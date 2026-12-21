@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .candles import TF_LABELS, tf_label
-from .config import Config
+from .config import PROVIDER_OTCFEED, Config
 from .payout import NO_PAYOUT_TEXT
 
 MSK = ZoneInfo("Europe/Moscow")
@@ -226,12 +226,22 @@ def render_start(state: UserState, cfg: Config | None = None, suspended: bool = 
         if suspended
         else ""
     )
+    provider_note = ""
+    if cfg is not None and getattr(cfg, "provider", "") == PROVIDER_OTCFEED:
+        delay_min = int(getattr(cfg, "data_delay_min", 15))
+        provider_note = (
+            f"<b>Источник котировок:</b> OTCFeed (книга {getattr(cfg, 'broker', 'pocketoption')}), "
+            f"данные с задержкой {delay_min} мин - это НЕ котировки реального времени.\n"
+        )
+    else:
+        provider_note = "<b>Источник котировок:</b> OTCharts\n"
     return _clip(
         "🤖 <b>Pocket Option OTC — бот аналитики</b>\n"
         "\n"
-        "Бот смотрит котировки OTC-инструментов (OTCharts) и ищет моменты, где "
+        "Бот смотрит котировки OTC-инструментов и ищет моменты, где "
         "технические индикаторы сходятся. Когда сигнал есть - показывает, почему.\n"
-        "\n"
+        + provider_note
+        + "\n"
         "<b>Как пользоваться</b>\n"
         "1) Нажмите «📊 Выбрать пару» - выберите инструмент.\n"
         "2) Нажмите «⏱ Выбрать таймфрейм» - M1, M2, M3, M5 или M15.\n"
@@ -326,6 +336,14 @@ def render_status_card(
     ]
     if plan:
         lines.append(f"Тариф: {plan}")
+    if getattr(cfg, "provider", "") == PROVIDER_OTCFEED:
+        delay_min = int(getattr(cfg, "data_delay_min", 15))
+        lines.append(f"Источник котировок: OTCFeed, задержка данных {delay_min} мин")
+        lines.append(
+            "Бесплатный тариф OTCFeed: живой поток недоступен, данные обновляются "
+            f"раз в ~{max(1, int(getattr(cfg, 'poll_interval', 300) // 60))} мин и отстают "
+            f"на {delay_min} мин."
+        )
     if suspended:
         lines.append(
             "⚠️ Доступ к котировкам закрыт тарифом (HTTP 402): свежих данных "
@@ -388,7 +406,19 @@ def render_signal(signal: Any, cfg: Config | None = None, utc_offset: int = 7200
     if quote_age is not None:
         lines.append(f"Задержка котировки: {float(quote_age):.0f} мс")
     source = getattr(signal, "data_source", "poll") or "poll"
-    lines.append(f"Источник данных: {source} ({'живой поток' if source == 'sse' else 'REST-опрос'})")
+    is_otcfeed = (
+        cfg is not None and getattr(cfg, "provider", "") == PROVIDER_OTCFEED
+    ) or source.startswith("otcfeed")
+    if is_otcfeed:
+        delay_min = int(getattr(cfg, "data_delay_min", 15) if cfg is not None else 15)
+        lines.append(
+            f"Источник данных: OTCFeed, задержка {delay_min} мин "
+            f"({source}) - это НЕ котировки реального времени"
+        )
+    else:
+        lines.append(
+            f"Источник данных: {source} ({'живой поток' if source == 'sse' else 'REST-опрос'})"
+        )
     payout = getattr(signal, "payout", None)
     if payout is None:
         lines.append(f"Выплата: {PAYOUT_UNAVAILABLE}")

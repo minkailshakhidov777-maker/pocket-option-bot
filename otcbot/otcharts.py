@@ -24,11 +24,12 @@ from typing import Any, AsyncIterator, Iterable
 import httpx
 
 from .config import USER_AGENT
+from .errors import ProviderError
 
 log = logging.getLogger(__name__)
 
 
-class OtChartsError(RuntimeError):
+class OtChartsError(ProviderError):
     """Base class for OTCharts errors."""
 
 
@@ -153,17 +154,26 @@ class OtChartsClient:
         return headers
 
     async def __aenter__(self) -> "OtChartsClient":
+        await self.start()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+    async def start(self) -> None:
+        """Открыть HTTP-клиент (можно вызвать повторно - безопасно)."""
         if self._client is None:
             self._client = httpx.AsyncClient(
                 headers=self._headers(),
                 timeout=httpx.Timeout(self.timeout, read=self.stream_timeout),
                 follow_redirects=True,
             )
-        return self
 
-    async def __aexit__(self, *exc: object) -> None:
+    async def close(self) -> None:
+        """Закрыть HTTP-клиент, если он принадлежит этому объекту."""
         if self._client is not None and self._owns_client:
             await self._client.aclose()
+            self._client = None
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._client is None:
