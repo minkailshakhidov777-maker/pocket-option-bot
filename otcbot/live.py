@@ -67,7 +67,8 @@ def choose_mode(live_mode: str, usage: Any = None) -> str:
     if live == "free":
         return MODE_POLL
     if live == "lite":
-        return MODE_SSE if plan in (PLAN_LITE, None) else MODE_POLL
+        # План неизвестен (usage недоступен) - SSE не включаем: это платная опция.
+        return MODE_SSE if plan == PLAN_LITE else MODE_POLL
     # auto
     if plan == PLAN_LITE:
         return MODE_SSE

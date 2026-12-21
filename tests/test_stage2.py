@@ -320,6 +320,9 @@ def test_detect_plan_and_choose_mode():
     assert choose_mode("auto", {"plan": "free"}) == "poll"
     assert choose_mode("free", {"plan": "lite"}) == "poll"
     assert choose_mode("lite", {"plan": "free"}) == "poll"
+    # План неизвестен (usage недоступен) - SSE не включаем: это платная опция.
+    assert choose_mode("lite", None) == "poll"
+    assert choose_mode("lite", {}) == "poll"
 
 
 def test_breakeven_and_no_payout_note():
