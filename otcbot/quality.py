@@ -1,0 +1,205 @@
+"""Quality and latency metrics for the collected feed.
+
+Delay model
+-----------
+The otc book stamps events with the broker clock (UTC+2). A tick therefore
+carries a broker timestamp; the real delay of the tick is
+
+    delay = received_at - (event_time + 7200)
+
+where received_at is our local wall clock (UTC). The result contains network
+latency plus clock drift; a negative value means our clock is ahead of the
+broker's.
+"""
+
+from __future__ import annotations
+
+import statistics
+import time
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+from .candles import detect_gaps
+
+
+@dataclass
+class DelayStats:
+    samples: int = 0
+    last_delay: float | None = None
+    median: float | None = None
+    p95: float | None = None
+    max: float | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "samples": self.samples,
+            "last_delay_sec": self.last_delay,
+            "median_delay_sec": self.median,
+            "p95_delay_sec": self.p95,
+            "max_delay_sec": self.max,
+        }
+
+
+def tick_delay(received_at: float, event_time: int, utc_offset: int = 7200) -> float:
+    """Delay of one tick in seconds (network + clock drift)."""
+    return received_at - (event_time + utc_offset)
+
+
+def estimate_rtt(samples: Iterable[float]) -> float | None:
+    """Rough RTT estimate: the smallest observed delay is the cleanest sample."""
+    values = [s for s in samples]
+    if not values:
+        return None
+    return min(values)
+
+
+class DelayTracker:
+    """Rolling delay statistics."""
+
+    def __init__(self, window: int = 500, utc_offset: int = 7200) -> None:
+        self.window = window
+        self.utc_offset = utc_offset
+        self._delays: list[float] = []
+        self.stats = DelayStats()
+
+    def add(self, received_at: float, event_time: int) -> float:
+        delay = tick_delay(received_at, event_time, self.utc_offset)
+        self._delays.append(delay)
+        if len(self._delays) > self.window:
+            self._delays.pop(0)
+        ordered = sorted(self._delays)
+        self.stats = DelayStats(
+            samples=len(ordered),
+            last_delay=delay,
+            median=statistics.median(ordered),
+            p95=ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))],
+            max=ordered[-1],
+        )
+        return delay
+
+    @property
+    def rtt_estimate(self) -> float | None:
+        return estimate_rtt(self._delays)
+
+
+def is_stale(last_event_time: int | None, now: float | None = None, utc_offset: int = 7200,
+             threshold_sec: int = 60) -> bool:
+    """True when the newest tick is older than threshold_sec."""
+    if last_event_time is None:
+        return True
+    now = now if now is not None else time.time()
+    age = now - (last_event_time + utc_offset)
+    return age > threshold_sec
+
+
+def gap_report(bar_times: Iterable[int], tf: int) -> dict[str, Any]:
+    """Report missing bars inside the covered range."""
+    times = sorted(set(bar_times))
+    missing = detect_gaps(times, tf)
+    covered = (times[-1] - times[0]) // tf + 1 if times else 0
+    return {
+        "bars": len(times),
+        "missing_bars": len(missing),
+        "missing_examples": missing[:10],
+        "coverage": (covered - len(missing)) / covered if covered else None,
+        "first_bar": times[0] if times else None,
+        "last_bar": times[-1] if times else None,
+    }
+
+
+@dataclass
+class HealthSnapshot:
+    """Everything /status and /quality need."""
+
+    mode: str
+    venue: str
+    symbols: list[str] = field(default_factory=list)
+    online: bool = False
+    last_tick_time: int | None = None
+    last_tick_received_at: float | None = None
+    last_tick_price: float | None = None
+    age_sec: float | None = None
+    delay: DelayStats = field(default_factory=DelayStats)
+    rtt_estimate: float | None = None
+    stale: bool = True
+    reconnects: int = 0
+    errors: int = 0
+    dropped_events: int = 0
+    gaps: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] | None = None
+    uptime_sec: float | None = None
+    counters: dict[str, float] = field(default_factory=dict)
+    db_counts: dict[str, int] = field(default_factory=dict)
+    note: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        data = {
+            "mode": self.mode,
+            "venue": self.venue,
+            "symbols": self.symbols,
+            "online": self.online,
+            "last_tick_time": self.last_tick_time,
+            "last_tick_received_at": self.last_tick_received_at,
+            "last_tick_price": self.last_tick_price,
+            "age_sec": self.age_sec,
+            "delay": self.delay.as_dict(),
+            "rtt_estimate_sec": self.rtt_estimate,
+            "stale": self.stale,
+            "reconnects": self.reconnects,
+            "errors": self.errors,
+            "dropped_events": self.dropped_events,
+            "gaps": self.gaps,
+            "usage": self.usage,
+            "uptime_sec": self.uptime_sec,
+            "counters": self.counters,
+            "db_counts": self.db_counts,
+            "note": self.note,
+        }
+        return data
+
+
+async def build_snapshot(
+    storage,
+    cfg,
+    tracker: DelayTracker | None = None,
+    online: bool = False,
+    reconnects: int = 0,
+    errors: int = 0,
+    dropped: int = 0,
+    started_at: float | None = None,
+    usage: dict[str, Any] | None = None,
+) -> HealthSnapshot:
+    """Build a health snapshot out of the database and live counters."""
+    now = time.time()
+    last = await storage.last_tick()
+    snap = HealthSnapshot(
+        mode=cfg.mode,
+        venue=cfg.venue,
+        symbols=list(cfg.symbols),
+        online=online,
+        reconnects=reconnects,
+        errors=errors,
+        dropped_events=dropped,
+        usage=usage,
+        counters=await storage.get_counters(),
+        db_counts=await storage.counts(),
+        uptime_sec=(now - started_at) if started_at else None,
+    )
+    if tracker is not None:
+        snap.delay = tracker.stats
+        snap.rtt_estimate = tracker.rtt_estimate
+    if last:
+        snap.last_tick_time = int(last["time"])
+        snap.last_tick_received_at = float(last["received_at"])
+        snap.last_tick_price = float(last["price"])
+        snap.age_sec = now - float(last["received_at"])
+        snap.stale = is_stale(int(last["time"]), now, cfg.utc_offset, cfg.stale_after_sec)
+    else:
+        snap.stale = True
+        snap.age_sec = None
+    gaps: dict[str, Any] = {}
+    for tf in cfg.timeframes:
+        candles = await storage.candles(cfg.symbols[0], tf, limit=500)
+        gaps[f"tf_{tf}"] = gap_report([int(c["time"]) for c in candles], tf)
+    snap.gaps = gaps
+    return snap
