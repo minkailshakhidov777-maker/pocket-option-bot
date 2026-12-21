@@ -24,7 +24,7 @@ from typing import Any
 from .backfill import backfill
 from .candles import CandleAggregator, pseudo_ticks_from_bars
 from .config import Config, db_path, load_config
-from .live import choose_mode, describe_mode
+from .live import PLAN_FREE, choose_mode, detect_plan, describe_mode
 from .quality import DelayTracker, build_snapshot
 from .quota import QuotaManager
 from .signals import Signal, SignalConfig, SignalEngine
@@ -170,6 +170,30 @@ class Collector:
                 continue
             await self._sleep(cfg.poll_interval_sec)
 
+    async def _warmup_history(self) -> None:
+        """Прогреть базу историей перед живым потоком.
+
+        На старте база пустая, а индикаторам (EMA200, RSI14, ATR) нужны
+        закрытые бары. На Lite живое окно - около 3 дней M1-баров, этого
+        хватает, чтобы сразу считать сигналы, а не ждать сутки накопления.
+        """
+        cfg = self.cfg
+        if not cfg.has_api_key:
+            return
+        base_tf = min(cfg.timeframes) if cfg.timeframes else 60
+        try:
+            async with OtChartsClient(
+                cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
+            ) as client:
+                for symbol in cfg.symbols:
+                    try:
+                        await self._poll_once(client, symbol, base_tf)
+                    except OtChartsError as exc:
+                        log.warning("прогрев истории не удался для %s: %s", symbol, exc)
+        except OtChartsError as exc:
+            log.warning("прогрев истории пропущен: %s", exc)
+        await self.storage.set_meta("warmed_up_at", str(time.time()))
+
     async def _poll_once(self, client: OtChartsClient, symbol: str, tf: int) -> None:
         """Один запрос: забираем максимум баров базового ТФ одним запросом."""
         cfg = self.cfg
@@ -233,6 +257,7 @@ class Collector:
         agg = CandleAggregator(cfg.timeframes)
         quota = QuotaManager(self.storage, cfg.quota_warn_ratio)
         log.info("sse mode: streaming %s from venue %s", cfg.symbols, cfg.venue)
+        await self._warmup_history()
         backoff = 1.0
         while not self._stop.is_set():
             try:
@@ -259,10 +284,13 @@ class Collector:
                     ):
                         await self._handle_event(event, agg)
                         backoff = 1.0
-            except OtChartsPlanError as exc:
+            except (OtChartsPlanError, OtChartsSuspendedError) as exc:
                 self.errors += 1
                 await self.storage.bump_counter("errors")
-                log.warning("stream refused by the plan (%s). Falling back to REST polling.", exc)
+                log.warning(
+                    "live stream refused by the plan (%s). Falling back to REST polling.", exc
+                )
+                await self.storage.set_meta("api_suspended_at", str(time.time()))
                 await self.run_poll()
                 return
             except OtChartsRateLimitError as exc:
@@ -379,15 +407,12 @@ class Collector:
         if stored in ("auto", "free", "lite"):
             cfg.live_mode = stored
             log.info("режим из настроек Telegram: %s", stored)
+
         if cfg.mode == "sse":
             # явный выбор пользователя (MODE=sse) - уважаем
             return "sse"
-        if cfg.mode == "poll" and cfg.mode_explicit:
-            return "poll"
-        if cfg.live_mode == "free":
-            return "poll"
-        if cfg.live_mode == "lite":
-            return "sse"
+
+        # Узнаём тариф: от него зависит, доступен ли живой поток.
         usage = None
         if cfg.has_api_key:
             try:
@@ -395,10 +420,21 @@ class Collector:
                     cfg.api_key, base_url=cfg.base_url, timeout=cfg.request_timeout
                 ) as client:
                     usage = await client.fetch_usage()
+            except OtChartsSuspendedError as exc:
+                # HTTP 402: провайдер закрыл доступ к API по тарифу.
+                usage = {"plan": PLAN_FREE}
+                log.warning("тариф не даёт доступа к API (%s) - работаем в режиме опроса", exc)
             except OtChartsError as exc:
                 log.warning("не удалось получить /v1/usage для выбора режима: %s", exc)
+
         mode = choose_mode(cfg.live_mode, usage)
-        log.info("%s", describe_mode(mode, cfg.live_mode, usage))
+        plan = detect_plan(usage)
+        log.info(
+            "выбран режим: %s (LIVE_MODE=%s, план: %s)",
+            mode,
+            cfg.live_mode,
+            plan or "неизвестен",
+        )
         await self.storage.set_meta("live_mode", cfg.live_mode)
         await self.storage.set_meta("usage", str(usage)[:2000] if usage else "")
         return mode

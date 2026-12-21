@@ -26,7 +26,17 @@ def detect_plan(payload: Any) -> str | None:
         if isinstance(nested, dict):
             data = {**payload, **nested}
             break
-    for name in ("plan", "plan_name", "tier", "subscription", "level"):
+    for name in (
+        "plan",
+        "plan_name",
+        "plan_id",
+        "tier",
+        "subscription",
+        "subscription_plan",
+        "level",
+        "access",
+        "package",
+    ):
         value = data.get(name)
         if isinstance(value, dict):
             value = value.get("name") or value.get("id")
@@ -36,11 +46,29 @@ def detect_plan(payload: Any) -> str | None:
                 return PLAN_LITE
             if "free" in low or "basic" in low:
                 return PLAN_FREE
-    # fallback: по квоте (Lite - 7000/день)
-    for key in ("limit", "daily_limit", "requests_limit", "quota"):
+    # fallback: по квоте (Lite - 7000/день, Free - 200 в первый месяц)
+    quota: float | None = None
+    for key in (
+        "limit",
+        "daily_limit",
+        "requests_limit",
+        "requests_per_day",
+        "quota",
+        "monthly_limit",
+    ):
         value = data.get(key)
-        if isinstance(value, (int, float)) and value >= 1000:
+        if isinstance(value, (int, float)):
+            quota = float(value)
+            if quota >= 1000:
+                return PLAN_LITE
+    # fallback: по числу доступных живых потоков (Lite - 1, Free - 0)
+    for key in ("streams", "live_streams", "max_streams", "stream_limit"):
+        value = data.get(key)
+        if isinstance(value, (int, float)) and value >= 1:
             return PLAN_LITE
+    # маленькая квота и отсутствие потоков - это Free
+    if quota is not None and quota < 1000:
+        return PLAN_FREE
     return None
 
 
@@ -67,11 +95,20 @@ def choose_mode(live_mode: str, usage: Any = None) -> str:
     if live == "free":
         return MODE_POLL
     if live == "lite":
-        # План неизвестен (usage недоступен) - SSE не включаем: это платная опция.
-        return MODE_SSE if plan == PLAN_LITE else MODE_POLL
-    # auto
+        # Явный выбор пользователя: пробуем живой поток. Если тариф его не
+        # держит, сам провайдер откажет (HTTP 400/402), и коллектор вернётся
+        # к REST-опросу - платный поток на Free так не откроется.
+        return MODE_POLL if plan == PLAN_FREE else MODE_SSE
+    # auto: решение по фактическому тарифу из /v1/usage
+    if plan == PLAN_FREE:
+        return MODE_POLL
     if plan == PLAN_LITE:
         return MODE_SSE
+    if isinstance(usage, dict):
+        # Тариф не распознан, но /v1/usage ответил - пробуем живой поток.
+        # Отказ провайдера (400/402) обрабатывается откатом на опрос.
+        return MODE_SSE
+    # usage недоступен вовсе - берём безопасный режим опроса.
     return MODE_POLL
 
 

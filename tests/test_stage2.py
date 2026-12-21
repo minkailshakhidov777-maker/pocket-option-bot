@@ -320,9 +320,14 @@ def test_detect_plan_and_choose_mode():
     assert choose_mode("auto", {"plan": "free"}) == "poll"
     assert choose_mode("free", {"plan": "lite"}) == "poll"
     assert choose_mode("lite", {"plan": "free"}) == "poll"
-    # План неизвестен (usage недоступен) - SSE не включаем: это платная опция.
-    assert choose_mode("lite", None) == "poll"
-    assert choose_mode("lite", {}) == "poll"
+    # Тариф известен как Lite - живой поток.
+    assert choose_mode("lite", {"plan": "lite"}) == "sse"
+    assert choose_mode("auto", {"usage": {"limit": 7000}}) == "sse"
+    # Тариф не распознан, но usage отвечает - пробуем поток, отказ откатит на опрос.
+    assert choose_mode("auto", {}) == "sse"
+    # usage недоступен вовсе - безопасный режим опроса.
+    assert choose_mode("auto", None) == "poll"
+    assert choose_mode("lite", None) == "sse"
 
 
 def test_breakeven_and_no_payout_note():
