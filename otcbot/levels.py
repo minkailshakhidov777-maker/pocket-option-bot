@@ -135,7 +135,7 @@ def build_levels(
     points = swing_points(highs, lows, left=left, right=right)
     clusters: list[dict[str, Any]] = []
     for point in sorted(points, key=lambda p: p.price):
-        if clusters and abs(point.price - clusters[-1]["price"]) <= tolerance:
+        if clusters and abs(point.price - clusters[-1]["price_sum"] / clusters[-1]["count"]) <= tolerance:
             clusters[-1]["price_sum"] += point.price
             clusters[-1]["count"] += 1
             clusters[-1]["points"].append(point)

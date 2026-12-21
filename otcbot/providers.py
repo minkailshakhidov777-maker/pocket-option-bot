@@ -220,7 +220,7 @@ class OtcfeedProvider(Provider):
         return payload
 
     async def fetch_usage(self) -> dict[str, Any]:
-        return self.client.fetch_usage()
+        return await self.client.fetch_usage()
 
     async def payout(self, symbol: str) -> float | None:
         """Выплата по символу из /v1/symbols (payout.value)."""

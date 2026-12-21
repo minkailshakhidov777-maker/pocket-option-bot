@@ -69,7 +69,7 @@ def parse_usage(payload: Any) -> UsageState:
     if not isinstance(payload, dict):
         return UsageState()
     data: dict[str, Any] = payload
-    for key in ("data", "usage", "quota"):
+    for key in ("data", "usage", "quota", "requests"):
         nested = data.get(key)
         if isinstance(nested, dict):
             data = {**payload, **nested}
