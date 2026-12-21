@@ -274,6 +274,15 @@ class Storage:
         await cur.close()
         return row["value"] if row else default
 
+    async def clear_meta(self, key: str) -> None:
+        await self.db.execute("DELETE FROM meta WHERE key=?", (key,))
+        await self.db.commit()
+
+    async def is_api_suspended(self) -> bool:
+        """True, если провайдер закрыл доступ к API текущим тарифом (HTTP 402)."""
+        value = await self.get_meta("api_suspended_at")
+        return bool(value)
+
     async def bump_counter(self, key: str, delta: float = 1.0) -> None:
         await self.db.execute(
             "INSERT INTO counters(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=counters.value+excluded.value",

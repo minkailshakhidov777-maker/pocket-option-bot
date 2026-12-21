@@ -137,6 +137,7 @@ class Collector:
                             await self._poll_once(client, symbol, tf)
                     await self.storage.record_health("collector", "ok", detail={"mode": "poll"})
                     await self.storage.set_meta("last_poll_ts", str(time.time()))
+                    await self.storage.clear_meta("api_suspended_at")
             except OtChartsSuspendedError as exc:
                 # Тариф без доступа к API (free tier на паузе или план не активен).
                 # Не долбим эндпоинт: ждём час и пробуем снова.
@@ -149,6 +150,7 @@ class Collector:
                 await self.storage.record_health(
                     "collector", "warn", detail={"suspended": True, "reason": str(exc)[:200]}
                 )
+                await self.storage.set_meta("api_suspended_at", str(time.time()))
                 await self._sleep(3600.0)
                 continue
             except OtChartsRateLimitError as exc:

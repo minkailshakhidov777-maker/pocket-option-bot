@@ -325,27 +325,46 @@ def register_handlers(dp: Dispatcher, ctx: BotContext) -> None:
 
     async def toggle_analysis(event: Any) -> None:
         st = await state()
+        suspended = await ctx.storage.is_api_suspended()
         if ctx.cfg.mode != "sse":
             minutes = int(ctx.cfg.poll_interval_sec // 60)
             st.analysis_running = False
             await save_state(ctx.storage, st)
-            text = (
-                "🚀 <b>Автоматический анализ недоступен на этом тарифе</b>\n\n"
-                "На тарифе Free данные приходят примерно раз в 4,5 часа (REST-опрос), "
-                "живого потока нет - автоматическая рассылка сигналов невозможна.\n"
-                f"Следующий опрос примерно через {minutes} мин.\n\n"
-                "Что можно сделать сейчас:\n"
-                "• нажать 🟢/🔴 и получить сигнал по свежим данным;\n"
-                "• перейти на тариф Lite (💳 Тарифы в настройках) - там включается "
-                "живой поток и автоматическая рассылка.\n\n"
-                "Бот не торгует и не гарантирует прибыль."
-            )
+            if suspended:
+                text = (
+                    "🚀 <b>Автоматический анализ невозможен</b>\n\n"
+                    "Провайдер закрыл доступ к API на этом тарифе (HTTP 402): "
+                    "свежих котировок нет, следующий опрос ничего не изменит.\n\n"
+                    "Что можно сделать:\n"
+                    "• перейти на тариф Lite (💳 Тарифы в настройках) - там живой "
+                    "поток и автоматическая рассылка;\n"
+                    "• подождать, пока OTCharts вернёт бесплатный тариф.\n\n"
+                    "Бот не торгует и не гарантирует прибыль."
+                )
+            else:
+                text = (
+                    "🚀 <b>Автоматический анализ недоступен на этом тарифе</b>\n\n"
+                    "На тарифе Free данные приходят примерно раз в 4,5 часа (REST-опрос), "
+                    "живого потока нет - автоматическая рассылка сигналов невозможна.\n"
+                    f"Следующий опрос примерно через {minutes} мин.\n\n"
+                    "Что можно сделать сейчас:\n"
+                    "• нажать 🟢/🔴 и получить сигнал по свежим данным;\n"
+                    "• перейти на тариф Lite (💳 Тарифы в настройках) - там включается "
+                    "живой поток и автоматическая рассылка.\n\n"
+                    "Бот не торгует и не гарантирует прибыль."
+                )
             await send(event, text, main_menu_keyboard(st))
             return
         st.analysis_running = not st.analysis_running
         await save_state(ctx.storage, st)
         minutes = await next_poll_minutes(ctx.storage, ctx.cfg)
-        text = render_status_card(st, ctx.cfg, mode=ctx.cfg.mode, next_poll_min=minutes)
+        text = render_status_card(
+            st,
+            ctx.cfg,
+            mode=ctx.cfg.mode,
+            next_poll_min=minutes,
+            suspended=suspended,
+        )
         await send(event, text, main_menu_keyboard(st))
 
     async def run_preflight(event: Any) -> None:
@@ -360,7 +379,10 @@ def register_handlers(dp: Dispatcher, ctx: BotContext) -> None:
     async def cmd_start(message: Message) -> None:
         await ctx.remember_chat(message.chat.id)
         st = await state()
-        await message.answer(render_start(st, ctx.cfg), reply_markup=main_menu_keyboard(st))
+        await message.answer(
+            render_start(st, ctx.cfg, suspended=await ctx.storage.is_api_suspended()),
+            reply_markup=main_menu_keyboard(st),
+        )
 
     @dp.message(Command("help"))
     async def cmd_help(message: Message) -> None:
@@ -373,7 +395,13 @@ def register_handlers(dp: Dispatcher, ctx: BotContext) -> None:
 
     @dp.message(Command("status"))
     async def cmd_status(message: Message) -> None:
-        await message.answer(render_status(ctx, await snapshot()))
+        text = render_status(ctx, await snapshot())
+        if await ctx.storage.is_api_suspended():
+            text += (
+                "\nAPI SUSPENDED: доступ к котировкам закрыт тарифом (HTTP 402), "
+                "свежих данных нет."
+            )
+        await message.answer(text)
 
     @dp.message(Command("price"))
     async def cmd_price(message: Message) -> None:

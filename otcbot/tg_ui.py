@@ -215,9 +215,17 @@ def _clip(text: str, limit: int = 3800) -> str:
 # ---------------------------------------------------------------------------
 # тексты
 # ---------------------------------------------------------------------------
-def render_start(state: UserState, cfg: Config | None = None) -> str:
+def render_start(state: UserState, cfg: Config | None = None, suspended: bool = False) -> str:
     """Стартовое сообщение: что умеет бот и как пользоваться."""
     mode_txt = describe_mode_text(cfg.mode if cfg else "poll", state.live_mode)
+    banner = (
+        "\n⚠️ <b>Внимание: доступ к котировкам закрыт тарифом.</b>\n"
+        "Провайдер отвечает «тариф не даёт доступ к API» (HTTP 402), "
+        "поэтому свежих данных сейчас нет и сигналы посчитать не по чему. "
+        "Нужен тариф Lite ($15/мес) либо возврат бесплатного тарифа.\n"
+        if suspended
+        else ""
+    )
     return _clip(
         "🤖 <b>Pocket Option OTC — бот аналитики</b>\n"
         "\n"
@@ -233,7 +241,8 @@ def render_start(state: UserState, cfg: Config | None = None) -> str:
         "\n"
         f"<b>Сейчас выбрано:</b> {state.pair}, {tf_label(state.timeframe)}\n"
         f"<b>Режим работы:</b> {mode_txt}\n"
-        "\n"
+        + banner
+        + "\n"
         "<b>Что бот НЕ делает</b>\n"
         "• не торгует и не открывает сделки за вас;\n"
         "• не гарантирует прибыль - score это технический балл, а не вероятность;\n"
@@ -302,6 +311,7 @@ def render_status_card(
     plan: str | None = None,
     last_poll_ts: float | None = None,
     next_poll_min: int | None = None,
+    suspended: bool = False,
 ) -> str:
     """Карточка статуса (кнопка «Начать анализ» и раздел «статус»)."""
     mode = mode or cfg.mode
@@ -316,7 +326,13 @@ def render_status_card(
     ]
     if plan:
         lines.append(f"Тариф: {plan}")
-    if mode != "sse":
+    if suspended:
+        lines.append(
+            "⚠️ Доступ к котировкам закрыт тарифом (HTTP 402): свежих данных "
+            "нет, сигналы посчитать не по чему. Нужен Lite ($15/мес) или "
+            "возврат бесплатного тарифа."
+        )
+    elif mode != "sse":
         lines.append(
             "На тарифе Free автоматическая рассылка недоступна: данные приходят "
             "раз в ~4,5 часа, живой поток - только на Lite."

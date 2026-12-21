@@ -34,6 +34,7 @@ class AnalysisOutcome:
     next_step: str = ""
     stale: bool = False
     source: str = "poll"
+    suspended: bool = False
 
     @property
     def has_data(self) -> bool:
@@ -68,10 +69,18 @@ async def analyze_pair(
         if bars:
             windows[tf] = bars
     if not windows:
-        outcome.next_step = (
-            "Данных по инструменту ещё нет. Бот собирает их при старте; "
-            "если база пустая, проверьте ключ OTCharts командой /status."
-        )
+        if await storage.is_api_suspended():
+            outcome.suspended = True
+            outcome.next_step = (
+                "Данных нет и сейчас не будет: провайдер закрыл доступ к API "
+                "на этом тарифе (HTTP 402). Нужен тариф Lite ($15/мес) или "
+                "возврат бесплатного тарифа - бот подхватит данные сам."
+            )
+        else:
+            outcome.next_step = (
+                "Данных по инструменту ещё нет. Бот собирает их при старте; "
+                "если база пустая, проверьте ключ OTCharts командой /status."
+            )
         return outcome
 
     base_bars = windows.get(base_tf) or []
