@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from .config import PROVIDER_OTCFEED, Config
+from .config import PROVIDER_OTCFEED, Config, signal_overrides
 from .signals import Signal, SignalConfig, SignalEngine
 from .storage import Storage
 
@@ -51,6 +51,7 @@ def _signal_config(cfg: Config, pair: str, base_tf: int) -> SignalConfig:
         expiry_bars=cfg.expiry_bars,
         poll_interval_sec=cfg.poll_interval,
         max_data_age_sec=cfg.signal_max_data_age_sec,
+        **signal_overrides(cfg),
     )
 
 

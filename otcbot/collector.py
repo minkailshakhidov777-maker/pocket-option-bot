@@ -23,7 +23,7 @@ from typing import Any
 
 from .backfill import backfill
 from .candles import CandleAggregator, pseudo_ticks_from_bars
-from .config import PROVIDER_OTCFEED, Config, db_path, load_config
+from .config import PROVIDER_OTCFEED, Config, db_path, load_config, signal_overrides
 from .errors import ProviderError
 from .live import PLAN_FREE, choose_mode, detect_plan, describe_mode
 from .quality import DelayTracker, build_snapshot
@@ -64,6 +64,7 @@ class Collector:
             expiry_bars=cfg.expiry_bars,
             poll_interval_sec=cfg.poll_interval,
             max_data_age_sec=cfg.signal_max_data_age_sec,
+            **signal_overrides(cfg),
         )
         poll_tfs = cfg.poll_timeframes or [min(cfg.timeframes)]
         self.poll_agg = CandleAggregator([tf for tf in cfg.timeframes if tf not in poll_tfs])

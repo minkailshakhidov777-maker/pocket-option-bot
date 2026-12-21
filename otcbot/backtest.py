@@ -34,6 +34,10 @@ class BacktestParams:
     min_confirmations: int = 4
     walk_forward_ratio: float = 0.7
     timeframes: tuple[int, ...] = (60, 120, 180, 300, 900)
+    # Нижний порог score, с которого вообще собираются сделки. Нужен, чтобы
+    # walk-forward мог подобрать порог на всей сетке (60..85), а не только
+    # на сделках, уже прошедших min_score.
+    walk_forward_floor: float = 60.0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +48,7 @@ class BacktestParams:
             "min_score": self.min_score,
             "min_confirmations": self.min_confirmations,
             "walk_forward_ratio": self.walk_forward_ratio,
+            "walk_forward_floor": self.walk_forward_floor,
             "timeframes": list(self.timeframes),
         }
 
@@ -189,7 +194,7 @@ def run_backtest(
         pair=params.pair,
         base_tf=params.base_tf,
         timeframes=params.timeframes,
-        min_score=params.min_score,
+        min_score=min(params.min_score, params.walk_forward_floor),
         min_confirmations=params.min_confirmations,
         expiry_bars=params.expiry_bars,
         poll_interval_sec=10**9,  # в бэктесте возраст данных не блокирует расчёт
@@ -234,17 +239,19 @@ def run_backtest(
             )
         )
 
-    result.trades = trades
-    summary = summarize(trades)
+    all_trades = trades
+    signal_trades = [t for t in all_trades if t.score >= params.min_score]
+    result.trades = signal_trades
+    summary = summarize(signal_trades)
     summary["bars_used"] = len(base)
     summary["skip_reasons"] = skip_reasons
     summary["by_timeframe"] = {
-        str(tf): summarize([t for t in trades if t.timeframe == tf])
-        for tf in sorted({t.timeframe for t in trades})
+        str(tf): summarize([t for t in signal_trades if t.timeframe == tf])
+        for tf in sorted({t.timeframe for t in signal_trades})
     }
     result.summary = summary
-    result.calibration = calibrate(trades)
-    result.walk_forward = _walk_forward(trades, params)
+    result.calibration = calibrate(all_trades)
+    result.walk_forward = _walk_forward(all_trades, params)
     return result
 
 
@@ -277,12 +284,18 @@ def _walk_forward(trades: Sequence[Trade], params: BacktestParams) -> dict[str, 
             best = expectancy
             best_threshold = threshold
     chosen = [t for t in out_sample if t.score >= best_threshold]
+    baseline = summarize(out_sample)
     return {
         "in_sample_signals": len(in_sample),
         "out_of_sample_signals": len(out_sample),
         "learned_threshold": best_threshold,
         "in_sample": summarize([t for t in in_sample if t.score >= best_threshold]),
         "out_of_sample": summarize(chosen),
+        "out_of_sample_baseline": {
+            "signals": baseline["signals"],
+            "winrate": baseline["winrate"],
+            "note": "все сделки второй половины (порог не применялся) - базовая линия",
+        },
         "note": "порог подобран на in-sample, проверен на out-of-sample",
     }
 

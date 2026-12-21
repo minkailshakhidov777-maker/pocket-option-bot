@@ -130,6 +130,22 @@ class Config:
     min_score: float = 70.0
     min_confirmations: int = 4
     expiry_bars: int = 3
+    # Порог «мёртвого» рынка: ATR/цена меньше этого - бар не торгуем.
+    # Для OTC-реальности Pocket Option медианный ATR/цена на M1 ~0.00036
+    # (1% квантиль ~0.00031), поэтому прежний порог 0.0004 резал ~13%
+    # эпизодов истории. Новый порог 0.00025 ниже 1% квантиля реальной
+    # истории. См. README, раздел «Калибровка score».
+    signal_min_atr_ratio: float = 0.00025
+    # Порог «рынка без волатильности»: ширина полос Боллинджера / ATR.
+    signal_flat_width_atr_ratio: float = 1.5
+    # Порог вклада блока, ниже которого блок не участвует в score.
+    signal_min_block_contribution: float = 0.05
+    # Показатели степени для шкалы score (см. otcbot.signals.compute_score).
+    signal_score_alignment_exp: float = 0.45
+    signal_score_coverage_exp: float = 0.4
+    signal_score_quality_floor: float = 0.5
+    # Порог вклада блока для попадания в список подтверждений.
+    signal_confirmation_contribution: float = 0.30
 
     def __post_init__(self) -> None:
         # OTCFeed отдаёт время в настоящем UTC (без смещения часов брокера),
@@ -255,7 +271,32 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         min_score=_env_float("MIN_SCORE", 70.0),
         min_confirmations=_env_int("MIN_CONFIRMATIONS", 4),
         expiry_bars=_env_int("EXPIRY_BARS", 3),
+        signal_min_atr_ratio=_env_float("SIGNAL_MIN_ATR_RATIO", 0.00025),
+        signal_flat_width_atr_ratio=_env_float("SIGNAL_FLAT_WIDTH_ATR_RATIO", 1.5),
+        signal_min_block_contribution=_env_float("SIGNAL_MIN_BLOCK_CONTRIBUTION", 0.05),
+        signal_score_alignment_exp=_env_float("SIGNAL_SCORE_ALIGNMENT_EXP", 0.45),
+        signal_score_coverage_exp=_env_float("SIGNAL_SCORE_COVERAGE_EXP", 0.4),
+        signal_score_quality_floor=_env_float("SIGNAL_SCORE_QUALITY_FLOOR", 0.5),
+        signal_confirmation_contribution=_env_float("SIGNAL_CONFIRMATION_CONTRIBUTION", 0.30),
     )
+
+
+def signal_overrides(cfg: Config) -> dict:
+    """Дополнительные параметры сигнального ядра, взятые из конфига.
+
+    Используется во всех местах, где создаётся ``SignalConfig``
+    (analysis, collector, cli), чтобы калиброванные значения не
+    расходились между путями запуска.
+    """
+    return {
+        "min_atr_ratio": cfg.signal_min_atr_ratio,
+        "flat_width_atr_ratio": cfg.signal_flat_width_atr_ratio,
+        "min_block_contribution": cfg.signal_min_block_contribution,
+        "score_alignment_exp": cfg.signal_score_alignment_exp,
+        "score_coverage_exp": cfg.signal_score_coverage_exp,
+        "score_quality_floor": cfg.signal_score_quality_floor,
+        "confirmation_contribution": cfg.signal_confirmation_contribution,
+    }
 
 
 def db_path(cfg: Config) -> Path:

@@ -17,7 +17,7 @@ import time
 from .backfill import backfill, backfill_provider
 from .backtest import BacktestParams, run_backtest_from_db
 from .collector import Collector
-from .config import PROVIDER_OTCFEED, db_path, load_config
+from .config import PROVIDER_OTCFEED, db_path, load_config, signal_overrides
 from .otcharts import OtChartsClient, OtChartsError
 from .providers import build_provider
 from .payout import NO_PAYOUT_TEXT, breakeven_winrate
@@ -173,6 +173,7 @@ async def cmd_analyze(args: argparse.Namespace) -> int:
             min_confirmations=cfg.min_confirmations,
             expiry_bars=cfg.expiry_bars,
             poll_interval_sec=cfg.poll_interval_sec,
+            **signal_overrides(cfg),
         )
         engine = SignalEngine(sig_cfg)
         result = engine.evaluate(windows, now=time.time())

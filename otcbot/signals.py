@@ -57,8 +57,31 @@ class SignalConfig:
     poll_interval_sec: int = 16200
     max_data_age_sec: int | None = None  # по умолчанию 2 * poll_interval_sec
     flat_bb_percentile: float = 0.20
+    # «Рынок без волатильности»: ширина полос Боллинджера меньше этого
+    # числа ATR. На реальной OTC-истории Pocket Option отношение
+    # ширина/ATR: медиана ~4.2, 5% квантиль ~2.4, поэтому порог 1.5
+    # не отсекает ни одного реального бара, но отсекает вырожденный
+    # рынок без разброса (см. README, раздел «Калибровка score»).
+    flat_width_atr_ratio: float = 1.5
     atr_spike_k: float = 2.5
-    min_atr_ratio: float = 0.0004
+    # Минимальный ATR в долях цены. Для OTC-реальности Pocket Option
+    # медианный ATR/цена на минутных барах ~0.00036 (1% квантиль ~0.00031),
+    # поэтому прежний порог 0.0004 отсекал ~13% эпизодов истории и половину
+    # минутных баров. Новый порог (0.00025) ниже 1% квантиля реальной
+    # истории - на живых данных он не отсекает ни одного бара, но отсекает
+    # вырожденный «мёртвый» рынок (см. README, раздел «Калибровка score»).
+    min_atr_ratio: float = 0.00025
+    # Порог вклада блока (0..1), ниже которого блок не считается
+    # «участвующим» в оценке и не входит в знаменатель score.
+    min_block_contribution: float = 0.05
+    # Степень «покрытия» (доли веса, дающей направленный вклад) в score.
+    score_coverage_exp: float = 0.4
+    # Показатель степени выравнивания score: score ~ alignment**exp.
+    score_alignment_exp: float = 0.45
+    # Нижняя граница множителя качества данных: score * (floor + (1-floor)*q).
+    score_quality_floor: float = 0.5
+    # Порог вклада блока для попадания в список подтверждений.
+    confirmation_contribution: float = 0.30
     utc_offset: int = 7200
     ema_periods: tuple[int, ...] = (9, 21, 50, 200)
 
@@ -133,6 +156,100 @@ def _clip(value: float, low: float = -1.0, high: float = 1.0) -> float:
     return max(low, min(high, value))
 
 
+@dataclass
+class ScoreBreakdown:
+    """Разложение технического score.
+
+    * ``alignment`` - согласованность направленных вкладов блоков (0..1);
+      это НЕ вероятность выигрыша, а мера того, насколько блоки единодушны
+      и сильны в выбранном направлении;
+    * ``coverage`` - доля суммарного веса блоков, давших направленный вклад
+      (0..1): показывает, сколько независимых источников подтверждают
+      направление;
+    * ``contributions`` - подписанный вклад каждого блока (-1..1).
+    """
+
+    score: float
+    alignment: float
+    coverage: float
+    contributions: dict[str, float]
+    quality: float
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "score": self.score,
+            "alignment": round(self.alignment, 3),
+            "coverage": round(self.coverage, 3),
+            "quality": round(self.quality, 3),
+            "contributions": {k: round(v, 3) for k, v in self.contributions.items()},
+        }
+
+
+def compute_score(
+    blocks: dict[str, Any],
+    sign: float,
+    quality: float = 1.0,
+    cfg: SignalConfig | None = None,
+) -> ScoreBreakdown:
+    """Технический score (0..100) из блоков оценки.
+
+    Формула (перекалибрована на реальной истории OTCFeed):
+
+    ``e_b = clip(bias_b * sign, -1, 1) * strength_b`` - подписанный вклад
+    блока ``b`` (положительный - за выбранное направление, отрицательный -
+    против него).
+
+    ``alignment = Σ w_b * e_b / Σ w_b`` - средневзвешенный вклад только по
+    блокам-участникам (``|e_b| >= min_block_contribution``). Блоки, которые
+    не дают направленного сигнала (нет паттерна, нет уровня), не «разбавляют»
+    оценку нулями, а просто не участвуют.
+
+    ``coverage = Σ w_b`` по блокам-участникам - доля веса, реально
+    подтверждающего направление.
+
+    ``raw = max(alignment, 0) * coverage**score_coverage_exp``
+
+    ``score = 100 * raw**score_alignment_exp *
+    (quality_floor + (1 - quality_floor) * quality)``
+
+    Степени выравнивания и покрытия подобраны на реальной истории OTCFeed
+    (3 дня, po.EURUSD_otc / po.GBPUSD_otc / po.AUDUSD_otc, base M1): при них
+    шкала рабочая - значения 90+ достижимы, а медиана score (~54) не
+    привязана к исходу сделки (см. README, раздел «Калибровка score»).
+
+    Итог: score отражает СИЛУ технического соответствия (насколько сильны и
+    единодушны блоки и сколько их реально работает), а не вероятность
+    выигрыша. Фактическая успешность измеряется отдельно - бэктестом.
+    """
+    cfg = cfg or SignalConfig()
+    contributions: dict[str, float] = {}
+    for name, block in blocks.items():
+        weight = BLOCK_WEIGHTS.get(name, 0.0)
+        if weight <= 0:
+            continue
+        contributions[name] = _clip(block.bias * sign, -1.0, 1.0) * block.strength
+    participating = {
+        name: value
+        for name, value in contributions.items()
+        if abs(value) >= cfg.min_block_contribution
+    }
+    coverage = sum(BLOCK_WEIGHTS[name] for name in participating)
+    if coverage > 0:
+        alignment = sum(BLOCK_WEIGHTS[name] * value for name, value in participating.items()) / coverage
+    else:
+        alignment = 0.0
+    quality_factor = cfg.score_quality_floor + (1.0 - cfg.score_quality_floor) * quality
+    raw = max(alignment, 0.0) * (coverage ** cfg.score_coverage_exp)
+    score = 100.0 * (raw ** cfg.score_alignment_exp) * quality_factor
+    return ScoreBreakdown(
+        score=round(score, 1),
+        alignment=alignment,
+        coverage=coverage,
+        contributions=contributions,
+        quality=quality,
+    )
+
+
 class SignalEngine:
     """Собирает сигнал из нескольких блоков оценки.
 
@@ -202,32 +319,26 @@ class SignalEngine:
             silence.append("тренд старших таймфреймов явно смотрит в другую сторону")
 
         # -- расчёт score ------------------------------------------------
-        total_weight = 0.0
-        weighted = 0.0
-        for name, block in blocks.items():
-            weight = BLOCK_WEIGHTS.get(name, 0.0)
-            if weight <= 0:
-                continue
-            aligned = _clip(block.bias * sign, 0.0, 1.0) * block.strength
-            total_weight += weight
-            weighted += weight * aligned
-        score = 100.0 * weighted / total_weight if total_weight else 0.0
-        quality = blocks.get("quality")
-        if quality is not None:
-            score *= 0.5 + 0.5 * quality.strength
-        score = round(score, 1)
+        quality_block = blocks.get("quality")
+        quality = quality_block.strength if quality_block is not None else 1.0
+        breakdown = compute_score(blocks, sign, quality=quality, cfg=cfg)
+        score = breakdown.score
 
         confirmations = []
         for name, block in blocks.items():
-            contribution = _clip(block.bias * sign, 0.0, 1.0) * block.strength
-            if contribution >= 0.35 and name != "quality":
+            contribution = breakdown.contributions.get(name)
+            if contribution is None:
+                continue
+            if contribution >= cfg.confirmation_contribution and name != "quality":
                 confirmations.append(f"{name}: {block.note}")
 
         reasons = [f"{name}: {block.note}" for name, block in blocks.items() if block.note]
 
         components = {name: round(block.score, 1) for name, block in blocks.items()}
         components["score"] = score
-        components["quality"] = round(quality.strength, 3) if quality else 1.0
+        components["quality"] = round(quality, 3)
+        components["alignment"] = round(breakdown.alignment, 3)
+        components["coverage"] = round(breakdown.coverage, 3)
 
         if len(confirmations) < cfg.min_confirmations:
             silence.append(
@@ -327,7 +438,7 @@ class SignalEngine:
         if votes:
             vote_bias = sum(votes) / len(votes)
             r2 = trend.r2 if trend is not None else 0.0
-            trend_strength = min(1.0, abs(vote_bias) * (0.4 + 0.6 * r2))
+            trend_strength = min(1.0, abs(vote_bias) * (0.55 + 0.45 * r2))
             bias = _clip(0.7 * vote_bias + 0.3 * slope_bias)
             blocks["trend"] = _Block(bias, trend_strength, "; ".join(notes))
         else:
@@ -354,7 +465,7 @@ class SignalEngine:
             notes.append(f"импульс за 3 бара {change:.8f} = {impulse:.2f} ATR")
         if mom_bias:
             mom_bias = _clip(0.7 * mom_bias + 0.3 * impulse)
-            mom_strength = min(1.0, 0.4 + 0.4 * abs(mom_bias))
+            mom_strength = min(1.0, 0.45 + 0.55 * abs(mom_bias))
         blocks["momentum"] = _Block(mom_bias, mom_strength, "; ".join(notes) or "нет данных")
 
         # -- осцилляторы --------------------------------------------------
@@ -408,7 +519,7 @@ class SignalEngine:
             elif bb_now.upper != bb_now.lower:
                 pos = _clip((price - bb_now.mid) / (bb_now.upper - bb_now.mid))
             vol_bias = pos
-            vol_strength = 0.3 + 0.4 * abs(pos)
+            vol_strength = min(1.0, 0.35 + 0.65 * abs(pos))
             notes.append(f"BB width {bb_now.width_pct:.3f}%, цена {'выше' if pos > 0 else 'ниже'} средней")
             if widths:
                 # для оценки «флэта» берём абсолютную ширину полос: в сильном
@@ -422,6 +533,16 @@ class SignalEngine:
                         f"своей истории (порог {int(cfg.flat_bb_percentile * 100)}%)"
                     )
         blocks["volatility"] = _Block(vol_bias, vol_strength, "; ".join(notes) or "нет данных")
+
+        # -- рынок без разброса (ширина полос уже ATR) ---------------------
+        if bb_now is not None and atr_now:
+            dispersion = bb_now.width_abs / atr_now
+            details["bb_width_atr"] = dispersion
+            if dispersion < cfg.flat_width_atr_ratio:
+                silence.append(
+                    f"рынок без волатильности: ширина полос Боллинджера {dispersion:.2f} x ATR "
+                    f"(порог {cfg.flat_width_atr_ratio})"
+                )
 
         # -- аномальная волатильность / низкий ATR -------------------------
         if atr_now is not None and atr_values:
@@ -492,7 +613,7 @@ class SignalEngine:
                 vote = 0.7 * vote + 0.3 * (1.0 if tf_e21[-1] > tf_e50[-1] else -1.0)
             r2 = tf_trend.r2 if tf_trend is not None else 0.0
             biases.append(vote)
-            strengths.append(0.4 + 0.6 * r2)
+            strengths.append(0.45 + 0.55 * r2)
             notes.append(f"{tf_label(tf)}: EMA9 {'>' if tf_e9[-1] > tf_e21[-1] else '<'} EMA21")
         if biases:
             mtf_bias = sum(biases) / len(biases)
