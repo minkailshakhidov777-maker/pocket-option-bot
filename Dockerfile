@@ -15,6 +15,4 @@ COPY pytest.ini README.md ./
 
 RUN mkdir -p /app/data
 
-VOLUME ["/app/data"]
-
-CMD ["python", "-m", "otcbot.cli", "collector"]
+CMD ["python", "-m", "otcbot.cli", "run"]
