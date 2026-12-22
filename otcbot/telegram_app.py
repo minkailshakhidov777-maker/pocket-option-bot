@@ -46,10 +46,12 @@ from .tg_ui import (
     render_signal,
     render_signal_row,
     render_start,
-    render_stats,
+    render_stats_with_manual,
     render_status_card,
     save_state,
     settings_keyboard,
+    signal_mark_keyboard,
+    history_mark_keyboard,
     stats_menu_keyboard,
     tf_menu_keyboard,
 )
@@ -138,6 +140,30 @@ def render_status(ctx: BotContext | None, snap) -> str:
         )
     else:
         lines.append(f"provider: {provider_name}")
+    accounts = list(getattr(snap, "accounts", None) or [])
+    accounts_count = int(getattr(snap, "accounts_count", 0) or 0)
+    if provider_name == PROVIDER_OTCFEED:
+        lines.append(f"accounts: {accounts_count}")
+        lines.append(f"tracked pairs: {len(snap.symbols)} ({', '.join(snap.symbols)})")
+        if accounts:
+            for acc in accounts:
+                lines.append(
+                    "  account #{idx}: charts {used}/{limit} (left {left}), "
+                    "requests {req}/{rlimit} (left {rleft}){ex}".format(
+                        idx=acc.get("index", 0) + 1,
+                        used=acc.get("charts_used", 0),
+                        limit=acc.get("charts_limit", 5),
+                        left=acc.get("charts_remaining", 0),
+                        req=acc.get("requests_used", 0),
+                        rlimit=acc.get("requests_limit", 0),
+                        rleft=acc.get("requests_remaining", 0),
+                        ex=" [daily limit reached]" if acc.get("exhausted") else "",
+                    )
+                )
+        else:
+            lines.append("  accounts: no pool state yet (first poll not finished)")
+    if snap.age_sec is not None:
+        lines.append(f"data age: {snap.age_sec:.0f}s")
     if snap.last_tick_price is not None:
         lines.append(f"last tick: {snap.last_tick_price} (bar time {snap.last_tick_time}, age {snap.age_sec:.1f}s)")
     else:
@@ -307,19 +333,68 @@ def register_handlers(dp: Dispatcher, ctx: BotContext) -> None:
                 f"{wanted.upper()}, но движок указывает в другую сторону "
                 f"({signal.direction}). Показываю фактический вердикт.\n\n"
             ) + text
-        await _remember_signal(ctx, st, signal)
-        await send(event, text, main_menu_keyboard(st))
+        signal_id = await _remember_signal(ctx, st, signal)
+        if signal_id:
+            await send(event, text, signal_mark_keyboard(signal_id))
+        else:
+            await send(event, text, main_menu_keyboard(st))
+
+    async def mark_signal(event: Any, arg: str | None) -> None:
+        """Зафиксировать ручную отметку исхода (🟢 UP / 🔴 DOWN)."""
+        raw = str(arg or "").strip()
+        if ":" not in raw:
+            await event.answer("Некорректная отметка", show_alert=True)
+            return
+        raw_id, _, raw_result = raw.rpartition(":")
+        try:
+            signal_id = int(raw_id)
+        except ValueError:
+            await event.answer("Некорректный сигнал", show_alert=True)
+            return
+        result = raw_result.strip().upper()
+        if result not in ("UP", "DOWN"):
+            await event.answer("Некорректная отметка", show_alert=True)
+            return
+        try:
+            outcome = await ctx.storage.mark_signal_result(signal_id, result)
+        except Exception as exc:  # pragma: no cover - ошибки базы
+            log.warning("не удалось сохранить отметку: %s", exc)
+            await event.answer("Не удалось сохранить отметку", show_alert=True)
+            return
+        if not outcome.get("ok"):
+            await event.answer("Сигнал не найден", show_alert=True)
+            return
+        if outcome.get("changed"):
+            text = (
+                "✅ Отметка сохранена: "
+                + ("🟢 UP (выигрыш)" if result == "UP" else "🔴 DOWN (проигрыш)")
+                + f"\n\nSignal #{signal_id}"
+            )
+        else:
+            saved = outcome.get("result")
+            text = (
+                "ℹ️ Отметка уже была: "
+                + ("🟢 UP" if saved == "UP" else "🔴 DOWN")
+                + f"\n\nПовторное нажатие ничего не меняет."
+            )
+        await event.answer(text, show_alert=True)
 
     async def show_history(event: Any) -> None:
         st = await state()
         await resolve_outcomes(ctx.storage, ctx.cfg, pair=st.pair)
         rows = await ctx.storage.list_signals(limit=10)
-        await send(event, render_history(rows, ctx.cfg.utc_offset), main_menu_keyboard(st))
+        text = render_history(rows, ctx.cfg.utc_offset)
+        text += (
+            "\n\n<i>Отметьте результат трейда кнопками 🟢 UP / 🔴 DOWN "
+            "(отметка ставится один раз на сигнал).</i>"
+        )
+        await send(event, text, history_mark_keyboard(rows))
 
     async def show_stats(event: Any, days: int) -> None:
         await resolve_outcomes(ctx.storage, ctx.cfg)
         stats = await ctx.storage.stats_over(days=days)
-        await send(event, render_stats(stats, days), stats_menu_keyboard())
+        manual = await ctx.storage.manual_stats(days=days)
+        await send(event, render_stats_with_manual(stats, days, manual), stats_menu_keyboard())
 
     async def show_settings(event: Any) -> None:
         st = await state()
@@ -509,6 +584,8 @@ def register_handlers(dp: Dispatcher, ctx: BotContext) -> None:
         elif action == "signal":
             wanted = "BUY" if arg.lower() == "buy" else "SELL"
             await show_signal(callback, wanted)
+        elif action == "mark":
+            await mark_signal(callback, arg)
         elif action == "history":
             await show_history(callback)
         elif action == "stats":
@@ -546,7 +623,7 @@ async def _remember_signal(ctx: BotContext, state: UserState, signal: Any) -> in
     try:
         rows = await ctx.storage.list_signals(limit=1, pair=signal.pair)
         if rows and int(rows[0].get("entry_ts") or 0) == int(signal.entry_ts):
-            return None
+            return int(rows[0]["id"])
         return await ctx.storage.save_signal(signal)
     except Exception as exc:  # pragma: no cover - не ломаем интерфейс из-за базы
         log.warning("не удалось сохранить сигнал: %s", exc)

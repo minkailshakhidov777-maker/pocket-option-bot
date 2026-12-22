@@ -66,6 +66,10 @@ class OtcfeedAuthError(OtcfeedError):
     """401/403 - ключ отсутствует или недействителен."""
 
 
+class OtcfeedDailyLimitError(OtcfeedError):
+    """403 «daily chart limit» - аккаунт исчерпал дневной лимит графиков."""
+
+
 class OtcfeedNotFoundError(OtcfeedError):
     """404 - неизвестный символ или таймфрейм."""
 
@@ -275,6 +279,11 @@ class OtcfeedClient:
             return {"data": data}
         snippet = text[:300].replace("\n", " ")
         if status in (401, 403):
+            low = snippet.lower()
+            if "daily" in low and ("chart" in low or "limit" in low or "symbol" in low):
+                raise OtcfeedDailyLimitError(
+                    f"daily chart limit 403 from {resp.url}: {snippet}"
+                )
             raise OtcfeedAuthError(f"auth error {status} from {resp.url}: {snippet}")
         if status == 404:
             raise OtcfeedNotFoundError(f"not found {status} from {resp.url}: {snippet}")

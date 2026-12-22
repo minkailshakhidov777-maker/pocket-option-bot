@@ -86,17 +86,65 @@ async def cmd_selftest(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+async def _supervised_bot(cfg, dry: bool) -> None:
+    """Telegram-часть с перезапуском при падении."""
+    while True:
+        try:
+            if dry:
+                await run_dry(cfg)
+                return
+            await run_bot(cfg)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - сетевые сбои Telegram
+            logging.warning("Telegram-часть упала (%s), перезапуск через 5 с", exc)
+            await asyncio.sleep(5)
+
+
 async def cmd_run(args: argparse.Namespace) -> int:
-    """Collector and Telegram bot in one process - one Railway service."""
+    """Collector and Telegram bot in one process - one Railway service.
+
+    Сбор данных и бот работают параллельно: падение Telegram-части не
+    останавливает сбор (и наоборот), каждая часть перезапускается.
+    """
     cfg = load_config()
     collector = Collector(cfg)
     if not cfg.telegram_token:
         logging.warning("TELEGRAM_BOT_TOKEN is not set - the Telegram part stays in dry-run mode.")
-    bot_task = asyncio.create_task(run_bot(cfg) if cfg.telegram_token else run_dry(cfg))
+    bot_task = asyncio.create_task(_supervised_bot(cfg, dry=not cfg.telegram_token))
+    collector_task = asyncio.create_task(collector.run())
     try:
-        await collector.run()
+        while True:
+            done, pending = await asyncio.wait(
+                {bot_task, collector_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                exc = task.exception()
+                if exc is not None:
+                    logging.warning("задача упала: %s", exc)
+                    if task is collector_task:
+                        collector_task = asyncio.create_task(collector.run())
+                    else:
+                        bot_task = asyncio.create_task(
+                            _supervised_bot(cfg, dry=not cfg.telegram_token)
+                        )
+                else:
+                    # Задача завершилась штатно - сбор не должен останавливаться.
+                    if task is collector_task:
+                        logging.warning("сбор завершился, перезапускаем")
+                        collector_task = asyncio.create_task(collector.run())
+                    else:
+                        logging.warning("Telegram-часть завершилась, перезапускаем")
+                        bot_task = asyncio.create_task(
+                            _supervised_bot(cfg, dry=not cfg.telegram_token)
+                        )
+    except asyncio.CancelledError:
+        raise
     finally:
-        bot_task.cancel()
+        for task in (bot_task, collector_task):
+            task.cancel()
+        await asyncio.gather(bot_task, collector_task, return_exceptions=True)
 
 
 async def cmd_preflight(args: argparse.Namespace) -> int:

@@ -74,7 +74,9 @@ CREATE TABLE IF NOT EXISTS signals (
     latency_ms     REAL,
     quote_age_ms   REAL,
     payout         REAL,
-    created_ts     REAL NOT NULL
+    created_ts     REAL NOT NULL,
+    user_result    TEXT,
+    user_result_ts REAL
 );
 CREATE INDEX IF NOT EXISTS idx_signals_entry ON signals(entry_ts);
 CREATE INDEX IF NOT EXISTS idx_signals_pair_tf ON signals(pair, timeframe);
@@ -110,7 +112,7 @@ def summarize_rows(rows: Sequence[dict]) -> dict[str, Any]:
     losses = 0
     pending = 0
     for row in rows:
-        outcome = row.get("outcome")
+        outcome = row.get("outcome") or row.get("user_result")
         if outcome == "UP":
             wins += 1
         elif outcome == "DOWN":
@@ -168,6 +170,8 @@ class Storage:
                 "quote_age_ms": "REAL",
                 "payout": "REAL",
                 "entry_price": "REAL",
+                "user_result": "TEXT",
+                "user_result_ts": "REAL",
             }
         }
         for table, columns in wanted.items():
@@ -431,6 +435,102 @@ class Storage:
         row = await cur.fetchone()
         await cur.close()
         return int(row["id"])
+
+    async def mark_signal_result(self, signal_id: int, result: str) -> dict[str, Any]:
+        """Идемпотентно зафиксировать ручную отметку исхода сигнала.
+
+        Первая отметка сохраняется: повторное нажатие ничего не меняет.
+        ``result`` - ``UP`` (выигрыш) или ``DOWN`` (проигрыш).
+        """
+        value = str(result).strip().upper()
+        if value not in ("UP", "DOWN"):
+            raise ValueError(f"неизвестный результат: {result!r}")
+        row = await self.signal_by_id(int(signal_id))
+        if row is None:
+            return {"ok": False, "reason": "not_found", "result": None}
+        existing = row.get("user_result")
+        if existing:
+            return {
+                "ok": True,
+                "changed": False,
+                "result": existing,
+                "signal_id": int(signal_id),
+            }
+        ts = time.time()
+        await self.db.execute(
+            "UPDATE signals SET user_result = ?, user_result_ts = ? WHERE id = ?",
+            (value, ts, int(signal_id)),
+        )
+        await self.db.commit()
+        return {
+            "ok": True,
+            "changed": True,
+            "result": value,
+            "signal_id": int(signal_id),
+            "marked_ts": ts,
+        }
+
+    async def signal_by_id(self, signal_id: int) -> dict[str, Any] | None:
+        cur = await self.db.execute(
+            "SELECT * FROM signals WHERE id = ?", (int(signal_id),)
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return dict(row) if row else None
+
+    async def manual_stats(self, days: int = 30) -> dict[str, Any]:
+        """Статистика по ручной разметке сигналов (кнопки 🟢/🔴).
+
+        Считаются только те сигналы, которые пользователь отметил сам.
+        P&L в единицах ставки: выигрыш +payout%, проигрыш -1.
+        Если payout неизвестен - P&L не показывается, только winrate.
+        """
+        since = time.time() - int(days) * 86400
+        cur = await self.db.execute(
+            "SELECT * FROM signals WHERE created_ts >= ? ORDER BY entry_ts",
+            (since,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        signals = [dict(r) for r in rows]
+        marked = [s for s in signals if s.get("user_result") in ("UP", "DOWN")]
+        wins = sum(1 for s in marked if s["user_result"] == "UP")
+        losses = sum(1 for s in marked if s["user_result"] == "DOWN")
+        resolved = wins + losses
+        winrate = (wins / resolved) if resolved else None
+
+        def _group(key: str) -> dict[str, Any]:
+            groups: dict[str, list[dict]] = {}
+            for row in marked:
+                groups.setdefault(str(row[key]), []).append(row)
+            return {name: summarize_rows(rows_) for name, rows_ in sorted(groups.items())}
+
+        pnl: float | None = None
+        if resolved:
+            total = 0.0
+            known = True
+            for row in marked:
+                payout = row.get("payout")
+                if payout is None:
+                    known = False
+                    break
+                total += (float(payout) / 100.0) if row["user_result"] == "UP" else -1.0
+            if known:
+                pnl = total
+
+        return {
+            "period_days": int(days),
+            "signals": len(signals),
+            "marked": len(marked),
+            "unmarked": len(signals) - len(marked),
+            "wins": wins,
+            "losses": losses,
+            "winrate": winrate,
+            "pnl_units": pnl,
+            "by_pair": _group("pair"),
+            "by_timeframe": _group("timeframe"),
+            "by_direction": _group("direction"),
+        }
 
     async def list_signals(
         self, limit: int = 50, pair: str | None = None, tf: int | None = None

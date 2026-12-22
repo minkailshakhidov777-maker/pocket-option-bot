@@ -465,6 +465,48 @@ def _loads(value: Any) -> list[str]:
     return []
 
 
+def render_manual_stats(manual: dict | None) -> list[str]:
+    """Блок статистики по ручной разметке (кнопки 🟢/🔴)."""
+    manual = manual or {}
+    if not manual.get("signals"):
+        return []
+    lines = ["", "<b>Ручная разметка (🟢/🔴)</b>"]
+    lines.append(
+        f"Всего сигналов: {manual.get('signals', 0)} · "
+        f"размечено вручную: {manual.get('marked', 0)} · "
+        f"без отметки: {manual.get('unmarked', 0)}"
+    )
+    lines.append(
+        f"🟢 выигрышей: {manual.get('wins', 0)} · 🔴 проигрышей: {manual.get('losses', 0)}"
+    )
+    lines.append(f"Winrate (по ручной разметке): {_pct(manual.get('winrate'))}")
+    pnl = manual.get("pnl_units")
+    if pnl is None:
+        lines.append("P&L в единицах ставки: неизвестен (нет данных о выплате)")
+    else:
+        lines.append(f"P&L в единицах ставки: {float(pnl):+.2f}")
+    for title, key in (
+        ("По парам", "by_pair"),
+        ("По таймфреймам", "by_timeframe"),
+        ("По направлению", "by_direction"),
+    ):
+        groups = manual.get(key) or {}
+        if not groups:
+            continue
+        parts = []
+        for name, row in groups.items():
+            label = name
+            if key == "by_timeframe":
+                try:
+                    label = tf_label(int(name))
+                except (TypeError, ValueError):
+                    label = str(name)
+            parts.append(f"{label}: {row.get('signals', 0)} шт., winrate {_pct(row.get('winrate'))}")
+        lines.append(f"{title}: " + "; ".join(parts))
+    lines.append("Разметка ставится один раз на сигнал - повторное нажатие ничего не меняет.")
+    return lines
+
+
 def render_signal_row(row: dict, utc_offset: int = 7200) -> str:
     """Текст сигнала по строке из базы (для автоматической рассылки)."""
     return render_signal(_SignalRow(row), None, utc_offset)
@@ -496,6 +538,9 @@ def render_history(rows: Sequence[dict], utc_offset: int = 7200, limit: int = 10
         tf = int(row.get("timeframe") or 0)
         outcome = row.get("outcome")
         outcome_txt = {"UP": "✅ вверх", "DOWN": "❌ вниз"}.get(outcome, "⏳ исход ещё не наступил")
+        manual = row.get("user_result")
+        if manual:
+            outcome_txt += f" · вручную: {'🟢 выигрыш' if manual == 'UP' else '🔴 проигрыш'}"
         confirmations = _loads(row.get("confirmations"))
         count = len(confirmations)
         lines.append(
@@ -582,6 +627,15 @@ def render_stats(stats: dict, days: int = 30, utc_offset: int = 7200) -> str:
     lines.append("")
     lines.append("Проценты показаны только там, где есть реальные исходы сигналов.")
     return _clip("\n".join(lines))
+
+
+def render_stats_with_manual(stats: dict, days: int = 30, manual: dict | None = None) -> str:
+    """Статистика + блок по ручной разметке."""
+    text = render_stats(stats, days)
+    extra = render_manual_stats(manual)
+    if not extra:
+        return text
+    return text + "\n" + "\n".join(extra)
 
 
 def render_settings(state: UserState, cfg: Config, mode: str | None = None) -> str:
@@ -761,6 +815,47 @@ def back_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+#: Сколько последних сигналов в истории получают кнопки разметки.
+MARK_HISTORY_LIMIT = 5
+
+
+def mark_row(signal_id: int, marked: str | None = None) -> list[InlineKeyboardButton]:
+    """Ряд кнопок 🟢 UP / 🔴 DOWN для одного сигнала."""
+    signal_id = int(signal_id)
+    up = InlineKeyboardButton(
+        text="🟢 UP" + (" ✅" if marked == "UP" else ""),
+        callback_data=make_callback("mark", f"{signal_id}:UP"),
+    )
+    down = InlineKeyboardButton(
+        text="🔴 DOWN" + (" ✅" if marked == "DOWN" else ""),
+        callback_data=make_callback("mark", f"{signal_id}:DOWN"),
+    )
+    return [up, down]
+
+
+def signal_mark_keyboard(signal_id: int, marked: str | None = None) -> InlineKeyboardMarkup:
+    """Клавиатура фиксации исхода трейда для карточки сигнала."""
+    rows = [mark_row(signal_id, marked)]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=make_callback("menu"))])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def history_mark_keyboard(rows: Sequence[dict]) -> InlineKeyboardMarkup:
+    """Клавиатура фиксации исходов для последних сигналов истории."""
+    keyboard_rows = []
+    for row in list(rows)[:MARK_HISTORY_LIMIT]:
+        if not row.get("id"):
+            continue
+        keyboard_rows.append(mark_row(int(row["id"]), row.get("user_result")))
+    if not keyboard_rows:
+        keyboard_rows = [[InlineKeyboardButton(text="⬅️ Назад", callback_data=make_callback("menu"))]]
+    else:
+        keyboard_rows.append(
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=make_callback("menu"))]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
+
+
 def stats_period_keyboard() -> InlineKeyboardMarkup:
     """Алиас для единообразия."""
     return stats_menu_keyboard()
@@ -781,7 +876,12 @@ __all__ = [
     "fmt_age",
     "fmt_ts",
     "load_state",
+    "history_mark_keyboard",
     "main_menu_keyboard",
+    "mark_row",
+    "render_manual_stats",
+    "render_stats_with_manual",
+    "signal_mark_keyboard",
     "make_callback",
     "pair_menu_keyboard",
     "parse_callback",

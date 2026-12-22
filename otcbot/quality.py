@@ -134,6 +134,9 @@ class HealthSnapshot:
     provider: str = "otcharts"
     broker: str = "pocketoption"
     data_delay_min: int = 0
+    #: Состояние аккаунтов OTCFeed (по каждому аккаунту).
+    accounts: list[dict[str, Any]] = field(default_factory=list)
+    accounts_count: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         data = {
@@ -160,8 +163,54 @@ class HealthSnapshot:
             "provider": self.provider,
             "broker": self.broker,
             "data_delay_min": self.data_delay_min,
+            "accounts": self.accounts,
+            "accounts_count": self.accounts_count,
         }
         return data
+
+
+async def _accounts_status(storage, count: int) -> list[dict[str, Any]]:
+    """Состояние аккаунтов OTCFeed из сохранённого в базе пула."""
+    raw = None
+    try:
+        raw = await storage.get_meta("otcfeed_accounts_state")
+    except Exception:  # pragma: no cover - база может быть недоступна
+        raw = None
+    if not raw:
+        return []
+    try:
+        import json as _json
+
+        data = _json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    accounts = data.get("accounts")
+    if not isinstance(accounts, list):
+        return []
+    charts_limit = int(data.get("charts_limit") or 5)
+    requests_limit = int(data.get("requests_limit") or 2000)
+    out: list[dict[str, Any]] = []
+    for index, acc in enumerate(accounts):
+        if not isinstance(acc, dict):
+            continue
+        charts = acc.get("charts") or []
+        requests = int(acc.get("requests") or 0)
+        out.append(
+            {
+                "index": int(acc.get("index", index)),
+                "charts_used": len(charts),
+                "charts_limit": charts_limit,
+                "charts_remaining": max(0, charts_limit - len(charts)),
+                "symbols": [str(s) for s in charts],
+                "requests_used": requests,
+                "requests_limit": requests_limit,
+                "requests_remaining": max(0, requests_limit - requests),
+                "exhausted": bool(acc.get("exhausted")),
+            }
+        )
+    return out
 
 
 async def build_snapshot(
@@ -194,6 +243,9 @@ async def build_snapshot(
     snap.provider = cfg.provider
     snap.broker = cfg.broker
     snap.data_delay_min = int(cfg.data_delay_min) if cfg.provider == "otcfeed" else 0
+    snap.accounts_count = max(1, len(getattr(cfg, "otcfeed_keys", []) or []))
+    if snap.provider == "otcfeed":
+        snap.accounts = await _accounts_status(storage, snap.accounts_count)
     if tracker is not None:
         snap.delay = tracker.stats
         snap.rtt_estimate = tracker.rtt_estimate

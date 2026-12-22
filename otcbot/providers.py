@@ -16,10 +16,16 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from .accounts import AccountPool
 from .config import Config
 from .errors import ProviderError
 from .otcharts import OtChartsClient, OtChartsError
-from .otcfeed import OtcfeedClient, OtcfeedError, tf_to_remote
+from .otcfeed import (
+    OtcfeedClient,
+    OtcfeedDailyLimitError,
+    OtcfeedError,
+    tf_to_remote,
+)
 
 log = logging.getLogger(__name__)
 
@@ -176,28 +182,81 @@ class OTChartsProvider(Provider):
 
 
 class OtcfeedProvider(Provider):
-    """Провайдер OTCFeed: бесплатный тариф, задержка 15 минут, без потока."""
+    """Провайдер OTCFeed: бесплатный тариф, задержка 15 минут, без потока.
+
+    Поддерживает несколько аккаунтов OTCFeed: у каждого свой дневной лимит
+    графиков (5 пар) и свой счётчик запросов. Пул аккаунтов распределяет
+    пары по кругу, а при HTTP 403 «daily chart limit» сбор переключается
+    на следующий аккаунт.
+    """
 
     name = PROVIDER_OTCFEED
 
     def __init__(self, cfg: Config) -> None:
         super().__init__(cfg)
-        self.client = OtcfeedClient(
-            cfg.otcfeed_api_key,
-            base_url=cfg.otcfeed_base_url,
-            timeout=cfg.request_timeout,
+        keys = list(cfg.otcfeed_keys)
+        if not keys and cfg.otcfeed_api_key:
+            keys = [cfg.otcfeed_api_key]
+        self._keys = keys
+        self._clients: list[OtcfeedClient] = [
+            OtcfeedClient(
+                key,
+                base_url=cfg.otcfeed_base_url,
+                timeout=cfg.request_timeout,
+            )
+            for key in keys
+            if key
+        ]
+        self._override: OtcfeedClient | None = None
+        self.pool = AccountPool(
+            # Без ключей оставляем один условный слот - чтобы работал
+            # подменённый клиент (тесты, одиночный аккаунт).
+            keys or ["_"],
+            charts_limit=cfg.otcfeed_charts_per_account,
+            requests_limit=cfg.otcfeed_daily_limit,
         )
         self._known_symbols: list[dict[str, Any]] | None = None
 
+    # -- совместимый доступ к клиенту первого аккаунта -------------------
+    @property
+    def client(self) -> OtcfeedClient | None:
+        """Клиент первого аккаунта (старые тесты подменяют его)."""
+        if self._override is not None:
+            return self._override
+        return self._clients[0] if self._clients else None
+
+    @client.setter
+    def client(self, value: OtcfeedClient) -> None:
+        self._override = value
+
+    def _client_for(self, index: int) -> OtcfeedClient | None:
+        if index == 0 and self._override is not None:
+            return self._override
+        if 0 <= index < len(self._clients):
+            return self._clients[index]
+        return self._override
+
     async def start(self) -> None:
-        await self.client.start()
+        for client in self._clients:
+            await client.start()
 
     async def close(self) -> None:
-        await self.client.close()
+        for client in self._clients:
+            await client.close()
+
+    # -- состояние пула (сохраняется в SQLite) ---------------------------
+    def pool_state(self) -> dict[str, Any]:
+        return self.pool.save()
+
+    def restore_pool_state(self, data: Any) -> bool:
+        return self.pool.load(data)
 
     async def symbols(self) -> list[dict[str, Any]]:
         if self._known_symbols is None:
-            self._known_symbols = await self.client.fetch_symbols()
+            client = self.client
+            if client is None:
+                return []
+            self._known_symbols = await client.fetch_symbols()
         return self._known_symbols
 
     async def candles(
@@ -212,15 +271,57 @@ class OtcfeedProvider(Provider):
         remote_symbol = self.resolve(symbol)
         # OTCFeed листает историю назад параметром ``to``
         end_ts = to if to is not None else before
-        payload = await self.client.fetch_candles(
-            remote_symbol, tf=remote_tf, limit=limit, to_ts=end_ts
-        )
-        payload["candles"] = list(payload.get("candles", []))
-        payload["local_symbol"] = symbol
-        return payload
+        index = self.pool.pick_account(symbol)
+        if index is None:
+            # Все аккаунты упёрлись в дневной лимит графиков.
+            raise OtcfeedDailyLimitError(
+                "OTCFeed: все аккаунты исчерпали дневной лимит графиков"
+            )
+        tried: set[int] = set()
+        last_error: Exception | None = None
+        while True:
+            tried.add(index)
+            client = self._client_for(index)
+            if client is None:
+                raise OtcfeedError("OTCFeed: нет клиента для аккаунта")
+            try:
+                payload = await client.fetch_candles(
+                    remote_symbol, tf=remote_tf, limit=limit, to_ts=end_ts
+                )
+            except OtcfeedDailyLimitError as exc:
+                # Аккаунт исчерпал лимит - помечаем и идём к следующему.
+                self.pool.note_request(index)
+                self.pool.mark_exhausted(index)
+                last_error = exc
+                nxt = self._next_account(index, tried)
+                if nxt is None:
+                    raise
+                index = nxt
+                continue
+            self.pool.note_request(index)
+            self.pool.open_chart(index, symbol)
+            self.pool.rotate_cursor(index)
+            payload["candles"] = list(payload.get("candles", []))
+            payload["local_symbol"] = symbol
+            return payload
+
+    def _next_account(self, index: int, tried: set[int]) -> int | None:
+        """Следующий аккаунт, у которого ещё есть дневной запас."""
+        total = self.pool.count
+        for offset in range(1, total + 1):
+            nxt = (index + offset) % total
+            if nxt in tried:
+                continue
+            if self.pool.accounts[nxt].exhausted:
+                continue
+            return nxt
+        return None
 
     async def fetch_usage(self) -> dict[str, Any]:
-        return await self.client.fetch_usage()
+        client = self.client
+        if client is None:
+            return {}
+        return await client.fetch_usage()
 
     async def payout(self, symbol: str) -> float | None:
         """Выплата по символу из /v1/symbols (payout.value)."""
@@ -232,7 +333,10 @@ class OtcfeedProvider(Provider):
         for item in items:
             if item.get("symbol") == remote:
                 value = item.get("payout")
-                return float(value) if isinstance(value, (int, float)) else None
+                if isinstance(value, (int, float)):
+                    return float(value)
+                if isinstance(value, dict) and isinstance(value.get("value"), (int, float)):
+                    return float(value["value"])
         return None
 
     @property

@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .accounts import parse_keys
+
 try:  # python-dotenv is optional at runtime
     from dotenv import load_dotenv
 
@@ -50,6 +52,31 @@ DEFAULT_OTCFEED_POLL_INTERVAL_SEC = 300
 
 #: Дневной лимит запросов OTCFeed Free.
 DEFAULT_OTCFEED_DAILY_LIMIT = 2000
+
+#: Дневной лимит графиков (пар) на один аккаунт OTCFeed Free.
+DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT = 5
+
+#: Максимум аккаунтов OTCFeed, которые бот умеет использовать.
+MAX_OTCFEED_ACCOUNTS = 3
+
+#: Пары по умолчанию для OTCFeed (5 на аккаунт × 3 аккаунта = 15).
+DEFAULT_OTCFEED_SYMBOLS = (
+    "EURUSD_otc",
+    "GBPUSD_otc",
+    "USDJPY_otc",
+    "USDCHF_otc",
+    "AUDUSD_otc",
+    "USDCAD_otc",
+    "NZDUSD_otc",
+    "EURGBP_otc",
+    "EURJPY_otc",
+    "GBPJPY_otc",
+    "EURCHF_otc",
+    "AUDJPY_otc",
+    "CADJPY_otc",
+    "CHFJPY_otc",
+    "GBPCHF_otc",
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -110,6 +137,12 @@ class Config:
     provider: str = PROVIDER_OTCHARTS
     broker: str = BROKER_POCKETOPTION
     otcfeed_api_key: str | None = None
+    # Все ключи OTCFeed (первый - обратная совместимость с OTCFEED_API_KEY).
+    otcfeed_api_keys: list[str] = field(default_factory=list)
+    # Сколько аккаунтов OTCFeed используем.
+    otcfeed_accounts: int = 1
+    # Дневной лимит графиков (пар) на один аккаунт.
+    otcfeed_charts_per_account: int = DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT
     otcfeed_base_url: str = OTCFEED_BASE_URL
     otcfeed_poll_interval_sec: int = DEFAULT_OTCFEED_POLL_INTERVAL_SEC
     otcfeed_daily_limit: int = DEFAULT_OTCFEED_DAILY_LIMIT
@@ -157,8 +190,27 @@ class Config:
     def active_api_key(self) -> str | None:
         """Ключ активного провайдера."""
         if self.provider == PROVIDER_OTCFEED:
+            if self.otcfeed_api_keys:
+                return self.otcfeed_api_keys[0]
             return self.otcfeed_api_key
         return self.api_key
+
+    @property
+    def otcfeed_keys(self) -> list[str]:
+        """Ключи OTCFeed, которые реально используются (с учётом числа аккаунтов)."""
+        keys = list(self.otcfeed_api_keys)
+        if not keys and self.otcfeed_api_key:
+            keys = [self.otcfeed_api_key]
+        count = max(1, min(int(self.otcfeed_accounts), MAX_OTCFEED_ACCOUNTS))
+        return keys[:count]
+
+    @property
+    def max_symbols(self) -> int:
+        """Сколько пар бот в состоянии тянуть (слоты × аккаунты)."""
+        if self.provider != PROVIDER_OTCFEED:
+            return len(self.symbols)
+        accounts = max(1, len(self.otcfeed_keys))
+        return accounts * max(1, int(self.otcfeed_charts_per_account))
 
     @property
     def has_api_key(self) -> bool:
@@ -235,12 +287,24 @@ def load_config(env: dict[str, str] | None = None) -> Config:
             timeframes.append(int(item))
         except ValueError:
             continue
+    # Пары: SYMBOLS (список) важнее SYMBOL (одна/несколько через запятую).
+    symbols = _env_list("SYMBOLS", ()) or _env_list("SYMBOL", ())
+    # Ключи OTCFeed: OTCFEED_API_KEYS (список) + OTCFEED_API_KEY (обратная
+    # совместимость, первый аккаунт).
+    otcfeed_keys = parse_keys(os.getenv("OTCFEED_API_KEYS"))
+    legacy_key = (os.getenv("OTCFEED_API_KEY") or "").strip()
+    if legacy_key and legacy_key not in otcfeed_keys:
+        otcfeed_keys.insert(0, legacy_key)
+    accounts = _env_int("OTCFEED_ACCOUNTS", len(otcfeed_keys) or 1)
+    accounts = max(1, min(accounts, MAX_OTCFEED_ACCOUNTS, len(otcfeed_keys) or 1))
+    if not symbols and provider == PROVIDER_OTCFEED:
+        symbols = list(DEFAULT_OTCFEED_SYMBOLS[: accounts * DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT])
     return Config(
         api_key=os.getenv("OTCHARTS_API_KEY") or None,
         telegram_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
         db_path=os.getenv("DB_PATH") or "data/otcbot.sqlite3",
         venue=os.getenv("VENUE") or "otc",
-        symbols=_env_list("SYMBOL", ("EURUSD_otc",)),
+        symbols=symbols or ["EURUSD_otc"],
         mode=mode,
         mode_explicit=mode_explicit,
         live_mode=live_mode,
@@ -256,6 +320,11 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         provider=provider,
         broker=broker,
         otcfeed_api_key=os.getenv("OTCFEED_API_KEY") or None,
+        otcfeed_api_keys=otcfeed_keys,
+        otcfeed_accounts=accounts,
+        otcfeed_charts_per_account=_env_int(
+            "OTCFEED_CHARTS_PER_ACCOUNT", DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT
+        ),
         otcfeed_base_url=os.getenv("OTCFEED_BASE_URL") or OTCFEED_BASE_URL,
         otcfeed_poll_interval_sec=_env_int(
             "OTCFEED_POLL_INTERVAL_SEC", DEFAULT_OTCFEED_POLL_INTERVAL_SEC

@@ -21,6 +21,7 @@ import random
 import time
 from typing import Any
 
+from .accounts import STATE_KEY as ACCOUNTS_STATE_KEY
 from .backfill import backfill
 from .candles import CandleAggregator, pseudo_ticks_from_bars
 from .config import PROVIDER_OTCFEED, Config, db_path, load_config, signal_overrides
@@ -37,7 +38,7 @@ from .otcharts import (
     OtChartsRateLimitError,
     OtChartsSuspendedError,
 )
-from .otcfeed import OtcfeedError, OtcfeedRateLimitError
+from .otcfeed import OtcfeedDailyLimitError, OtcfeedError, OtcfeedRateLimitError
 from .storage import Storage
 
 log = logging.getLogger(__name__)
@@ -102,11 +103,15 @@ class Collector:
         quota = QuotaManager(self.storage, cfg.quota_warn_ratio)
         await quota.restore()
         daily: DailyQuota | None = None
+        accounts = max(1, len(cfg.otcfeed_keys)) if self.is_otcfeed else 1
         if self.is_otcfeed:
-            # OTCFeed Free: 2000 запросов в сутки, 60 в минуту. Счётчика у
-            # провайдера нет - считаем сами и останавливаемся на 90%.
-            daily = DailyQuota(self.storage, cfg.otcfeed_daily_limit)
+            # OTCFeed Free: 2000 запросов в сутки НА АККАУНТ, 60 в минуту.
+            # Счётчика у провайдера нет - считаем сами и останавливаемся на 90%.
+            # Глобальный предохранитель масштабируется на число аккаунтов,
+            # а фактический лимит графиков держит пул аккаунтов.
+            daily = DailyQuota(self.storage, cfg.otcfeed_daily_limit * accounts)
             await daily.restore()
+            await self._restore_account_state()
         # Расход квоты: 1 запрос на цикл (M1) + редкая проверка /v1/usage.
         cycles_per_month = 30 * 86400 / max(1, cfg.poll_interval)
         usage_checks = 30 * 86400 / max(1, cfg.usage_check_interval_sec)
@@ -123,11 +128,13 @@ class Collector:
         )
         if self.is_otcfeed:
             log.warning(
-                "OTCFeed: данные с задержкой %d мин, дневной лимит %d запросов "
-                "(пауза на %d%%), поток live недоступен на бесплатном тарифе",
+                "OTCFeed: данные с задержкой %d мин, дневной лимит %d запросов на аккаунт "
+                "(%d аккаунт(ов), лимит %d графиков/аккаунт), поток live недоступен "
+                "на бесплатном тарифе",
                 cfg.data_delay_min,
                 cfg.otcfeed_daily_limit,
-                90,
+                accounts,
+                cfg.otcfeed_charts_per_account,
             )
         else:
             log.info(
@@ -173,7 +180,21 @@ class Collector:
                         for tf in poll_tfs:
                             if daily is not None:
                                 await daily.acquire()
-                            await self._poll_once(provider, symbol, tf)
+                            try:
+                                await self._poll_once(provider, symbol, tf)
+                            except OtcfeedDailyLimitError as exc:
+                                # Все аккаунты исчерпали дневной лимит графиков:
+                                # пропускаем пару, но сбор не останавливаем.
+                                log.warning(
+                                    "дневной лимит графиков исчерпан (%s) - пропускаем %s",
+                                    exc,
+                                    symbol,
+                                )
+                                await self.storage.record_health(
+                                    "quota", "warn", detail={"symbol": symbol, "reason": str(exc)[:200]}
+                                )
+                                break
+                    await self._save_account_state()
                     await self.storage.record_health("collector", "ok", detail={"mode": "poll"})
                     await self.storage.set_meta("last_poll_ts", str(time.time()))
                     await self.storage.clear_meta("api_suspended_at")
@@ -208,6 +229,40 @@ class Collector:
                 await self._sleep(delay)
                 continue
             await self._sleep(cfg.poll_interval)
+
+    async def _restore_account_state(self) -> None:
+        """Восстановить счётчики дневных лимитов OTCFeed из базы."""
+        provider = self.provider
+        restore = getattr(provider, "restore_pool_state", None)
+        if restore is None:
+            return
+        try:
+            raw = await self.storage.get_meta(ACCOUNTS_STATE_KEY)
+        except Exception:  # pragma: no cover - база может быть недоступна
+            return
+        if not raw:
+            return
+        try:
+            import json as _json
+
+            data = _json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if restore(data):
+            log.info("восстановлены дневные лимиты OTCFeed из базы")
+
+    async def _save_account_state(self) -> None:
+        """Сохранить счётчики дневных лимитов OTCFeed в базу."""
+        provider = self.provider
+        state = getattr(provider, "pool_state", None)
+        if state is None:
+            return
+        try:
+            import json as _json
+
+            await self.storage.set_meta(ACCOUNTS_STATE_KEY, _json.dumps(state()))
+        except Exception as exc:  # pragma: no cover - не ломаем сбор из-за базы
+            log.warning("не удалось сохранить состояние аккаунтов: %s", exc)
 
     async def _warmup_history(self) -> None:
         """Прогреть базу историей перед живым потоком.
