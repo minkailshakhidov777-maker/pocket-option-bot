@@ -146,6 +146,9 @@ class Config:
     otcfeed_base_url: str = OTCFEED_BASE_URL
     otcfeed_poll_interval_sec: int = DEFAULT_OTCFEED_POLL_INTERVAL_SEC
     otcfeed_daily_limit: int = DEFAULT_OTCFEED_DAILY_LIMIT
+    # Режим preview: брать публичные данные провайдера (без ключа), когда
+    # дневной лимит графиков исчерпан. 1 - включён (по умолчанию).
+    otcfeed_preview: bool = True
     # задержка данных провайдера в минутах (OTCFeed Free = 15)
     data_delay_min: int = DEFAULT_DATA_DELAY_MIN
     utc_offset: int = OTC_UTC_OFFSET
@@ -330,6 +333,8 @@ def load_config(env: dict[str, str] | None = None) -> Config:
             "OTCFEED_POLL_INTERVAL_SEC", DEFAULT_OTCFEED_POLL_INTERVAL_SEC
         ),
         otcfeed_daily_limit=_env_int("OTCFEED_DAILY_LIMIT", DEFAULT_OTCFEED_DAILY_LIMIT),
+        otcfeed_preview=(os.getenv("OTCFEED_PREVIEW") or "1").strip().lower()
+        not in ("0", "false", "no", "off"),
         data_delay_min=_env_int("DATA_DELAY_MIN", DEFAULT_DATA_DELAY_MIN),
         request_timeout=_env_float("REQUEST_TIMEOUT", 20.0),
         stale_after_sec=_env_int("STALE_AFTER_SEC", 60),

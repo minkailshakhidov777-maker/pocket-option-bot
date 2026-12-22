@@ -21,7 +21,7 @@ import random
 import time
 from typing import Any
 
-from .accounts import STATE_KEY as ACCOUNTS_STATE_KEY
+from .accounts import MODE_KEY, MODE_PREVIEW, STATE_KEY as ACCOUNTS_STATE_KEY
 from .backfill import backfill
 from .candles import CandleAggregator, pseudo_ticks_from_bars
 from .config import PROVIDER_OTCFEED, Config, db_path, load_config, signal_overrides
@@ -69,6 +69,14 @@ class Collector:
         )
         poll_tfs = cfg.poll_timeframes or [min(cfg.timeframes)]
         self.poll_agg = CandleAggregator([tf for tf in cfg.timeframes if tf not in poll_tfs])
+        # В режиме preview провайдер отдаёт только 1m и 5m; остальные
+        # таймфреймы (M2/M3/M15) агрегируем локально из минутных баров.
+        # M5 в preview берём у провайдера напрямую - локальная агрегация
+        # M5 перезаписала бы те же строки (symbol, 300, time).
+        self.preview_tfs = (60, 300)
+        self.preview_agg = CandleAggregator(
+            [tf for tf in cfg.timeframes if tf not in self.preview_tfs]
+        )
         # Провайдер котировок: OTCharts (по умолчанию) или OTCFeed.
         self.provider: Provider = build_provider(cfg)
         self.is_otcfeed = cfg.provider == PROVIDER_OTCFEED
@@ -77,6 +85,10 @@ class Collector:
         self.poll_source = "otcfeed_poll" if self.is_otcfeed else "otcharts_rest"
         self.own_source = "own_otcfeed_poll" if self.is_otcfeed else "own_poll"
         self.tick_source = "otcfeed_poll" if self.is_otcfeed else "poll_rest"
+        # Источники данных режима preview (публичный демо-уровень провайдера).
+        self.preview_source = "otcfeed_preview"
+        self.preview_own_source = "own_otcfeed_preview"
+        self.preview_tick_source = "otcfeed_preview"
 
     # -- helpers ----------------------------------------------------------
     def stop(self) -> None:
@@ -177,6 +189,11 @@ class Collector:
                     if note:
                         log.info("%s", note)
                     for symbol in cfg.symbols:
+                        mode = self._symbol_mode(provider, symbol)
+                        if mode == MODE_PREVIEW:
+                            # Пара переведена на публичный preview-уровень.
+                            await self._poll_preview(provider, symbol)
+                            continue
                         for tf in poll_tfs:
                             if daily is not None:
                                 await daily.acquire()
@@ -184,15 +201,17 @@ class Collector:
                                 await self._poll_once(provider, symbol, tf)
                             except OtcfeedDailyLimitError as exc:
                                 # Все аккаунты исчерпали дневной лимит графиков:
-                                # пропускаем пару, но сбор не останавливаем.
+                                # переводим пару на публичный preview-уровень.
                                 log.warning(
-                                    "дневной лимит графиков исчерпан (%s) - пропускаем %s",
+                                    "дневной лимит графиков исчерпан (%s) - %s",
                                     exc,
                                     symbol,
                                 )
                                 await self.storage.record_health(
                                     "quota", "warn", detail={"symbol": symbol, "reason": str(exc)[:200]}
                                 )
+                                if self._symbol_mode(provider, symbol) == MODE_PREVIEW:
+                                    await self._poll_preview(provider, symbol)
                                 break
                     await self._save_account_state()
                     await self.storage.record_health("collector", "ok", detail={"mode": "poll"})
@@ -285,6 +304,112 @@ class Collector:
         except (OtChartsError, OtcfeedError) as exc:
             log.warning("прогрев истории пропущен: %s", exc)
         await self.storage.set_meta("warmed_up_at", str(time.time()))
+
+    def _symbol_mode(self, provider: Provider, symbol: str) -> str:
+        """Режим источника для пары ("key" или "preview")."""
+        getter = getattr(provider, "mode_of", None)
+        if getter is None:
+            return MODE_KEY
+        try:
+            return str(getter(symbol))
+        except Exception:  # pragma: no cover - провайдер без пула
+            return MODE_KEY
+
+    async def _poll_preview(self, provider: Provider, symbol: str) -> None:
+        """Собрать пару с публичного preview-уровня провайдера.
+
+        Preview отдаёт максимум 120 баров за запрос и только базовые
+        таймфреймы 1m и 5m. M5 берём у провайдера (120 баров - хватает
+        для анализа), M2/M3/M15 агрегируем локально из минутных баров.
+        Накопление идёт в SQLite, поэтому со временем баров становится
+        достаточно; логика анализа не ослабляется.
+        """
+        cfg = self.cfg
+        preview = getattr(provider, "preview_candles", None)
+        if preview is None:
+            return
+        now = time.time()
+        minute_bars: list[dict] = []
+        for tf in self.preview_tfs:
+            try:
+                payload = await preview(symbol, tf=tf, limit=120)
+            except (OtcfeedError, ProviderError) as exc:
+                log.warning("preview-запрос не удался для %s (tf=%s): %s", symbol, tf, exc)
+                continue
+            bars = [b for b in (payload.get("candles", []) or []) if b.get("complete", True)]
+            if not bars:
+                continue
+            rows = [
+                {
+                    "symbol": symbol,
+                    "tf": tf,
+                    "time": int(bar["time"]),
+                    "open": float(bar["open"]),
+                    "high": float(bar["high"]),
+                    "low": float(bar["low"]),
+                    "close": float(bar["close"]),
+                    "volume": float(bar.get("volume") or 0.0),
+                    "tick_count": 0,
+                    "closed": 1,
+                    "source": self.preview_source,
+                    "received_at": now,
+                }
+                for bar in bars
+            ]
+            await self.storage.upsert_candles(rows)
+            await self.storage.bump_counter("preview_bars", len(rows))
+            if tf == 60:
+                minute_bars = bars
+        # M2/M3/M15 строим локально из накопленных минутных баров в базе.
+        # Минутная история растёт от опроса к опросу, поэтому и число
+        # закрытых баров на этих таймфреймах растёт.
+        if self.preview_agg.timeframes:
+            # Читаем накопленную минутную историю: чем больше её в базе,
+            # тем больше закрытых баров на M2/M3/M15 (60 баров - минимум
+            # для анализа, он не ослабляется).
+            stored = await self.storage.candles(symbol, 60, limit=2000)
+            if stored:
+                agg = CandleAggregator(list(self.preview_agg.timeframes))
+                closed: list[Any] = []
+                for ts, price in pseudo_ticks_from_bars(stored):
+                    closed.extend(agg.add_tick(symbol, ts, price).closed_candles)
+                closed.extend(agg.flush())
+                if closed:
+                    await self.storage.upsert_candles(
+                        [c.as_row(self.preview_own_source, now) for c in closed]
+                    )
+                    await self.storage.bump_counter("own_candles", len(closed))
+        if minute_bars:
+            last = minute_bars[-1]
+            await self.storage.insert_tick(
+                symbol,
+                int(last["time"]),
+                float(last["close"]),
+                received_at=now,
+                source=self.preview_tick_source,
+            )
+            self.tracker.add(now, int(last["time"]))
+        await self._report_preview_coverage(symbol)
+
+    async def _report_preview_coverage(self, symbol: str) -> None:
+        """Честно сказать, сколько закрытых баров накоплено в preview-режиме.
+
+        Требование анализа - 60 закрытых баров на таймфрейм. Пока их
+        меньше, сигнала по этому таймфрейму не будет: это ожидаемо.
+        """
+        need = max(1, int(getattr(self._signal_cfg, "min_bars", 60) or 60))
+        short: list[str] = []
+        for tf in sorted(set(int(t) for t in self.cfg.timeframes) | {300, 900}):
+            count = len(await self.storage.candles(symbol, tf, limit=500))
+            if count < need:
+                short.append(f"{tf}s:{count}/{need}")
+        if short:
+            log.warning(
+                "preview %s: недостаточно закрытых баров (%s) - сигнала по этим "
+                "таймфреймам пока нет, история копится в базе",
+                symbol,
+                ", ".join(short),
+            )
 
     async def _poll_once(self, provider: Provider, symbol: str, tf: int) -> None:
         """Один запрос: забираем максимум баров базового ТФ одним запросом."""

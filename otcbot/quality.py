@@ -137,6 +137,8 @@ class HealthSnapshot:
     #: Состояние аккаунтов OTCFeed (по каждому аккаунту).
     accounts: list[dict[str, Any]] = field(default_factory=list)
     accounts_count: int = 0
+    #: Режим источника по парам: "key" или "preview".
+    source_modes: dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         data = {
@@ -165,8 +167,37 @@ class HealthSnapshot:
             "data_delay_min": self.data_delay_min,
             "accounts": self.accounts,
             "accounts_count": self.accounts_count,
+            "source_modes": dict(self.source_modes),
         }
         return data
+
+
+async def _source_modes(storage) -> dict[str, str]:
+    """Режим источника по парам (key/preview) из сохранённого пула."""
+    raw = None
+    try:
+        raw = await storage.get_meta("otcfeed_accounts_state")
+    except Exception:  # pragma: no cover - база может быть недоступна
+        raw = None
+    if not raw:
+        return {}
+    try:
+        import json as _json
+
+        data = _json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    modes = data.get("modes")
+    if not isinstance(modes, dict):
+        return {}
+    out: dict[str, str] = {}
+    for symbol, mode in modes.items():
+        text = str(mode)
+        if text in ("key", "preview"):
+            out[str(symbol)] = text
+    return out
 
 
 async def _accounts_status(storage, count: int) -> list[dict[str, Any]]:
@@ -246,6 +277,7 @@ async def build_snapshot(
     snap.accounts_count = max(1, len(getattr(cfg, "otcfeed_keys", []) or []))
     if snap.provider == "otcfeed":
         snap.accounts = await _accounts_status(storage, snap.accounts_count)
+        snap.source_modes = await _source_modes(storage)
     if tracker is not None:
         snap.delay = tracker.stats
         snap.rtt_estimate = tracker.rtt_estimate

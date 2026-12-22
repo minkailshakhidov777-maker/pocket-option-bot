@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from .accounts import AccountPool
+from .accounts import MODE_KEY, MODE_PREVIEW, AccountPool
 from .config import Config
 from .errors import ProviderError
 from .otcharts import OtChartsClient, OtChartsError
@@ -208,6 +208,12 @@ class OtcfeedProvider(Provider):
             if key
         ]
         self._override: OtcfeedClient | None = None
+        # Публичный preview-уровень провайдера: запрос без ключа.
+        self._preview_client = OtcfeedClient(
+            None,
+            base_url=cfg.otcfeed_base_url,
+            timeout=cfg.request_timeout,
+        )
         self.pool = AccountPool(
             # Без ключей оставляем один условный слот - чтобы работал
             # подменённый клиент (тесты, одиночный аккаунт).
@@ -259,6 +265,69 @@ class OtcfeedProvider(Provider):
             self._known_symbols = await client.fetch_symbols()
         return self._known_symbols
 
+    # -- режим источника (key / preview) ---------------------------------
+    def mode_of(self, symbol: str) -> str:
+        """Режим источника для пары: "key" или "preview"."""
+        return self.pool.mode_of(symbol)
+
+    def set_mode(self, symbol: str, mode: str) -> None:
+        """Переключить режим источника для пары (сохраняется в базе)."""
+        self.pool.set_mode(symbol, mode)
+
+    def modes_map(self) -> dict[str, str]:
+        return self.pool.modes_map()
+
+    def _switch_to_preview(self, symbol: str) -> None:
+        """Перевести пару на публичный preview-уровень (без ключа)."""
+        if not getattr(self.cfg, "otcfeed_preview", True):
+            return
+        if self.pool.mode_of(symbol) == MODE_PREVIEW:
+            return
+        self.pool.set_mode(symbol, MODE_PREVIEW)
+        log.warning(
+            "OTCFeed: %s переведён в режим preview - дневной лимит графиков "
+            "исчерпан, берём публичные данные (120 баров, задержка 15 мин)",
+            symbol,
+        )
+
+    def maybe_restore_key(self, symbol: str) -> bool:
+        """Вернуть пару в режим key, если слот аккаунта освободился.
+
+        Слоты аккаунтов освобождаются при сбросе суток (00:00 UTC) -
+        тогда дневной лимит графиков у провайдера снова доступен.
+        """
+        if self.pool.mode_of(symbol) != MODE_PREVIEW:
+            return False
+        # Возврат к ключам возможен, когда дневной лимит у провайдера снова
+        # доступен: слоты аккаунтов освобождаются при сбросе суток (00:00 UTC).
+        if self.pool.exhausted_accounts() > 0:
+            return False
+        if not self.pool.has_free_slot():
+            return False
+        self.pool.set_mode(symbol, MODE_KEY)
+        log.info("OTCFeed: %s возвращается в режим key (освободился слот)", symbol)
+        return True
+
+    async def preview_candles(
+        self,
+        symbol: str,
+        tf: int = 60,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Бары с публичного preview-уровня (без ключа, 120 баров)."""
+        remote_tf = tf_to_remote(tf)
+        if remote_tf not in ("1m", "5m"):
+            raise OtcfeedError(
+                "OTCFeed preview: доступны только таймфреймы 1m и 5m"
+            )
+        payload = await self._preview_client.fetch_preview_candles(
+            self.resolve(symbol), tf=remote_tf, limit=limit
+        )
+        payload["candles"] = list(payload.get("candles", []))
+        payload["local_symbol"] = symbol
+        payload["mode"] = MODE_PREVIEW
+        return payload
+
     async def candles(
         self,
         symbol: str,
@@ -267,6 +336,10 @@ class OtcfeedProvider(Provider):
         before: int | None = None,
         to: int | None = None,
     ) -> dict[str, Any]:
+        if self.pool.mode_of(symbol) == MODE_PREVIEW:
+            if not self.maybe_restore_key(symbol):
+                # Пара переведена на публичный preview-уровень провайдера.
+                return await self.preview_candles(symbol, tf=tf, limit=min(limit, 120))
         remote_tf = tf_to_remote(tf)
         remote_symbol = self.resolve(symbol)
         # OTCFeed листает историю назад параметром ``to``
@@ -274,6 +347,8 @@ class OtcfeedProvider(Provider):
         index = self.pool.pick_account(symbol)
         if index is None:
             # Все аккаунты упёрлись в дневной лимит графиков.
+            # Переводим пару на публичный preview-уровень провайдера.
+            self._switch_to_preview(symbol)
             raise OtcfeedDailyLimitError(
                 "OTCFeed: все аккаунты исчерпали дневной лимит графиков"
             )
@@ -295,6 +370,8 @@ class OtcfeedProvider(Provider):
                 last_error = exc
                 nxt = self._next_account(index, tried)
                 if nxt is None:
+                    # Ключи кончились - переходим на preview для этой пары.
+                    self._switch_to_preview(symbol)
                     raise
                 index = nxt
                 continue

@@ -33,6 +33,12 @@ DEFAULT_CHARTS_PER_ACCOUNT = 5
 #: Ключ в таблице ``meta``, где лежит состояние пула.
 STATE_KEY = "otcfeed_accounts_state"
 
+#: Режим источника: запрос с ключом аккаунта.
+MODE_KEY = "key"
+
+#: Режим источника: публичный preview-уровень провайдера (без ключа).
+MODE_PREVIEW = "preview"
+
 
 def utc_day(now: float | None = None) -> str:
     """Текущая дата по UTC (YYYY-MM-DD) - по ней сбрасываются лимиты."""
@@ -112,6 +118,8 @@ class AccountPool:
             AccountState(index=i) for i in range(len(self.keys))
         ]
         self._cursor = 0
+        #: символ -> режим источника ("key" или "preview").
+        self.modes: dict[str, str] = {}
 
     # -- размер пула ------------------------------------------------------
     @property
@@ -132,7 +140,39 @@ class AccountPool:
         self.day = today
         self.accounts = [AccountState(index=i) for i in range(len(self.keys))]
         self._cursor = 0
+        # Новые сутки - новые слоты: все символы возвращаются к ключам.
+        self.modes.clear()
         return True
+
+    # -- режим источника по символам --------------------------------------
+    def mode_of(self, symbol: str) -> str:
+        """Режим источника для пары: "key" (по умолчанию) или "preview".
+
+        Проверяем смену UTC-суток: после сброса в 00:00 UTC дневной лимит
+        графиков у провайдера снова доступен, поэтому все пары возвращаются
+        к режиму "key".
+        """
+        self.ensure_day()
+        return self.modes.get(symbol, MODE_KEY)
+
+    def set_mode(self, symbol: str, mode: str) -> None:
+        """Запомнить режим источника для пары."""
+        self.modes[symbol] = mode
+
+    def modes_map(self) -> dict[str, str]:
+        """Карта режимов источника (для /status и сохранения в базу)."""
+        return dict(self.modes)
+
+    def has_free_slot(self) -> bool:
+        """Есть ли аккаунт со свободным слотом графика.
+
+        Если слот освободился (например, после сброса суток), символы
+        можно снова опрашивать по ключу.
+        """
+        return any(
+            not acc.exhausted and len(acc.charts) < self.charts_limit
+            for acc in self.accounts
+        )
 
     # -- выбор аккаунта ---------------------------------------------------
     def owner_of(self, symbol: str) -> int | None:
@@ -251,6 +291,7 @@ class AccountPool:
             "charts_limit": self.charts_limit,
             "requests_limit": self.requests_limit,
             "accounts": [acc.as_dict() for acc in self.accounts],
+            "modes": dict(self.modes),
         }
 
     def load(self, data: Any) -> bool:
@@ -282,6 +323,14 @@ class AccountPool:
             for i in range(len(restored), len(self.accounts)):
                 restored.append(AccountState(index=i))
         self.accounts = restored
+        raw_modes = data.get("modes")
+        modes: dict[str, str] = {}
+        if isinstance(raw_modes, dict):
+            for key, value in raw_modes.items():
+                mode = str(value)
+                if mode in (MODE_KEY, MODE_PREVIEW):
+                    modes[str(key)] = mode
+        self.modes = modes
         return True
 
     def save(self) -> dict[str, Any]:
@@ -307,6 +356,8 @@ def parse_keys(raw: str | None) -> list[str]:
 
 __all__ = [
     "DEFAULT_CHARTS_PER_ACCOUNT",
+    "MODE_KEY",
+    "MODE_PREVIEW",
     "STATE_KEY",
     "AccountPool",
     "AccountState",

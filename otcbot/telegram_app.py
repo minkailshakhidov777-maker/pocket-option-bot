@@ -162,6 +162,22 @@ def render_status(ctx: BotContext | None, snap) -> str:
                 )
         else:
             lines.append("  accounts: no pool state yet (first poll not finished)")
+        modes = dict(getattr(snap, "source_modes", None) or {})
+        preview_pairs = [s for s in snap.symbols if modes.get(s) == "preview"]
+        for pair in snap.symbols:
+            state = "preview" if modes.get(pair) == "preview" else "key"
+            lines.append(f"  source mode: {pair} = {state}")
+        if preview_pairs:
+            lines.append(
+                "  preview = public demo tier of OTCFeed (no key): 120 bars per "
+                "request, 15 min delay, no payouts"
+            )
+            lines.append(
+                "  preview pairs may have fewer than 60 closed bars per timeframe "
+                "- no signal for that timeframe until history accumulates"
+            )
+        else:
+            lines.append("  source mode: key (all pairs)")
     if snap.age_sec is not None:
         lines.append(f"data age: {snap.age_sec:.0f}s")
     if snap.last_tick_price is not None:

@@ -57,6 +57,15 @@ FREE_DAILY_LIMIT = 2000
 #: Лимит запросов в минуту на Free.
 FREE_MINUTE_LIMIT = 60
 
+#: Сколько баров отдаёт публичный preview-уровень (без ключа) за запрос.
+PREVIEW_BAR_LIMIT = 120
+
+#: Режим источника: запрос с ключом аккаунта.
+MODE_KEY = "key"
+
+#: Режим источника: публичный preview-уровень провайдера (без ключа).
+MODE_PREVIEW = "preview"
+
 
 class OtcfeedError(ProviderError):
     """Базовая ошибка OTCFeed."""
@@ -335,12 +344,52 @@ class OtcfeedClient:
             "provider": "otcfeed",
             "symbol": symbol,
             "tf": tf,
+            "mode": MODE_KEY,
             "candles": candles,
             "delayed_minutes": payload.get("delayed_minutes", FREE_DELAY_MIN),
             "payout": float(payout) if payout is not None else None,
             "tier": payload.get("tier"),
             "crowd": payload.get("crowd"),
             "login_required": bool(payload.get("login_required", False)),
+        }
+
+    async def fetch_preview_candles(
+        self,
+        symbol: str,
+        tf: str = "1m",
+        limit: int = PREVIEW_BAR_LIMIT,
+        from_ts: int | None = None,
+        to_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Бары с публичного preview-уровня провайдера (без ключа).
+
+        Это штатный демо-уровень OTCFeed: запрос уходит БЕЗ заголовка
+        ``Authorization``, авторизация не обходится. Провайдер отдаёт
+        ровно 120 баров, задержка та же (15 минут), выплат нет, дневного
+        лимита графиков нет - только rate limit.
+        """
+        params: dict[str, Any] = {
+            "symbol": symbol,
+            "tf": tf,
+            "limit": max(1, min(PREVIEW_BAR_LIMIT, limit)),
+        }
+        if from_ts is not None:
+            params["from"] = int(from_ts)
+        if to_ts is not None:
+            params["to"] = int(to_ts)
+        payload = await self._get("/v1/candles", params, auth=False)
+        candles = normalise_candles(payload)
+        return {
+            "provider": "otcfeed",
+            "symbol": symbol,
+            "tf": tf,
+            "mode": MODE_PREVIEW,
+            "candles": candles,
+            "delayed_minutes": payload.get("delayed_minutes", FREE_DELAY_MIN),
+            "payout": None,
+            "tier": payload.get("tier") or MODE_PREVIEW,
+            "crowd": payload.get("crowd"),
+            "login_required": bool(payload.get("login_required", True)),
         }
 
     async def fetch_overview(self) -> dict[str, Any]:
