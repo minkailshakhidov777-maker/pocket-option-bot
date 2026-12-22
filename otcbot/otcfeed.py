@@ -280,7 +280,11 @@ class OtcfeedClient:
         snippet = text[:300].replace("\n", " ")
         if status in (401, 403):
             low = snippet.lower()
-            if "daily" in low and ("chart" in low or "limit" in low or "symbol" in low):
+            limit_markers = ("chart", "limit", "symbol", "a day", "per day")
+            if (
+                ("daily" in low or "a day" in low or "per day" in low)
+                and any(m in low for m in limit_markers)
+            ):
                 raise OtcfeedDailyLimitError(
                     f"daily chart limit 403 from {resp.url}: {snippet}"
                 )
