@@ -12,7 +12,7 @@
 Тарифы (по документации провайдера):
 
 * Free  $0  - данные с задержкой 15 минут, 3 дня истории, 60 req/min,
-  2000 req/сутки, живой поток (/v1/stream) недоступен;
+  50 req/сутки (сброс в 00:00 UTC), живой поток (/v1/stream) недоступен;
 * Starter $19 - live + stream, 30 дней истории;
 * Pro $49 - 365 дней, 300 req/min;
 * Business $149.
@@ -51,8 +51,10 @@ TF_REVERSE: dict[str, int] = {v: k for k, v in TF_MAP.items()}
 #: Задержка данных на бесплатном тарифе (минуты).
 FREE_DELAY_MIN = 15
 
-#: Дневной лимит запросов на Free.
-FREE_DAILY_LIMIT = 2000
+#: Дневной лимит запросов на Free (подтверждено по /pricing и /docs 2026-12:
+#: 50 запросов в сутки на ключ, сброс в 00:00 UTC; раньше в документации
+#: фигурировало 2000 - провайдер урезал лимит).
+FREE_DAILY_LIMIT = 50
 
 #: Лимит запросов в минуту на Free.
 FREE_MINUTE_LIMIT = 60
@@ -89,6 +91,18 @@ class OtcfeedRateLimitError(OtcfeedError):
     def __init__(self, message: str, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class OtcfeedDailyRequestLimitError(OtcfeedRateLimitError):
+    """429 «daily limit reached» - дневной лимит запросов ключа исчерпан.
+
+    Сбрасывается только в 00:00 UTC: ключ считается исчерпанным до сброса,
+    сбор уходит на следующий аккаунт, а при исчерпании всех - в preview.
+    Наследуется от OtcfeedRateLimitError, чтобы старые обработчики 429
+    продолжали работать.
+    """
+
+    daily = True
 
 
 class OtcfeedPlanError(OtcfeedError):
@@ -224,7 +238,7 @@ class OtcfeedClient:
         self.user_agent = user_agent
         self._client: httpx.AsyncClient | None = None
         # Локальный учёт расхода: провайдер не отдаёт публичный счётчик,
-        # поэтому считаем запросы сами (нужно для лимита 2000/сутки).
+        # поэтому считаем запросы сами (полезно для диагностики).
         self.requests_made = 0
         self.request_times: list[float] = []
 
@@ -306,6 +320,23 @@ class OtcfeedClient:
                 retry_after_val = float(retry_after) if retry_after else None
             except ValueError:
                 retry_after_val = None
+            low = snippet.lower()
+            daily_markers = (
+                "daily",
+                "per day",
+                "a day",
+                "day limit",
+                "requests a day",
+                "00:00 utc",
+                "quota",
+            )
+            is_daily = any(marker in low for marker in daily_markers) or (
+                retry_after_val is not None and retry_after_val >= 3600
+            )
+            if is_daily:
+                raise OtcfeedDailyRequestLimitError(
+                    f"daily request limit 429 from {resp.url}: {snippet}", retry_after_val
+                )
             raise OtcfeedRateLimitError(
                 f"rate limited 429 from {resp.url}: {snippet}", retry_after_val
             )

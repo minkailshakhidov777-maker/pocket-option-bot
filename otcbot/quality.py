@@ -221,7 +221,7 @@ async def _accounts_status(storage, count: int) -> list[dict[str, Any]]:
     if not isinstance(accounts, list):
         return []
     charts_limit = int(data.get("charts_limit") or 5)
-    requests_limit = int(data.get("requests_limit") or 2000)
+    requests_limit = int(data.get("requests_limit") or 50)
     out: list[dict[str, Any]] = []
     for index, acc in enumerate(accounts):
         if not isinstance(acc, dict):

@@ -23,7 +23,9 @@ from .otcharts import OtChartsClient, OtChartsError
 from .otcfeed import (
     OtcfeedClient,
     OtcfeedDailyLimitError,
+    OtcfeedDailyRequestLimitError,
     OtcfeedError,
+    OtcfeedRateLimitError,
     tf_to_remote,
 )
 
@@ -219,7 +221,8 @@ class OtcfeedProvider(Provider):
             # подменённый клиент (тесты, одиночный аккаунт).
             keys or ["_"],
             charts_limit=cfg.otcfeed_charts_per_account,
-            requests_limit=cfg.otcfeed_daily_limit,
+            requests_limit=cfg.otcfeed_daily_request_limit,
+            reserve_ratio=cfg.otcfeed_request_reserve_ratio,
         )
         self._known_symbols: list[dict[str, Any]] | None = None
 
@@ -285,10 +288,28 @@ class OtcfeedProvider(Provider):
             return
         self.pool.set_mode(symbol, MODE_PREVIEW)
         log.warning(
-            "OTCFeed: %s переведён в режим preview - дневной лимит графиков "
+            "OTCFeed: %s переведён в режим preview - дневной лимит OTCFeed "
             "исчерпан, берём публичные данные (120 баров, задержка 15 мин)",
             symbol,
         )
+
+    def all_accounts_exhausted(self) -> bool:
+        """Ни у одного аккаунта не осталось дневного запаса запросов."""
+        total = self.pool.count
+        if total <= 0:
+            return False
+        return all(not self.pool.has_capacity(i) for i in range(total))
+
+    def switch_all_to_preview(self) -> list[str]:
+        """Перевести все пары в режим key на preview (ключи кончились)."""
+        if not getattr(self.cfg, "otcfeed_preview", True):
+            return []
+        switched: list[str] = []
+        for symbol in self.cfg.symbols:
+            if self.pool.mode_of(symbol) != MODE_PREVIEW:
+                self._switch_to_preview(symbol)
+                switched.append(symbol)
+        return switched
 
     def maybe_restore_key(self, symbol: str) -> bool:
         """Вернуть пару в режим key, если слот аккаунта освободился.
@@ -350,7 +371,7 @@ class OtcfeedProvider(Provider):
             # Переводим пару на публичный preview-уровень провайдера.
             self._switch_to_preview(symbol)
             raise OtcfeedDailyLimitError(
-                "OTCFeed: все аккаунты исчерпали дневной лимит графиков"
+                "OTCFeed: все аккаунты исчерпали дневной лимит (графики или запросы)"
             )
         tried: set[int] = set()
         last_error: Exception | None = None
@@ -363,18 +384,33 @@ class OtcfeedProvider(Provider):
                 payload = await client.fetch_candles(
                     remote_symbol, tf=remote_tf, limit=limit, to_ts=end_ts
                 )
-            except OtcfeedDailyLimitError as exc:
-                # Аккаунт исчерпал лимит - помечаем и идём к следующему.
+            except (OtcfeedDailyLimitError, OtcfeedDailyRequestLimitError) as exc:
+                # Аккаунт исчерпал дневной лимит (графиков или запросов) -
+                # помечаем его исчерпанным до 00:00 UTC и идём к следующему.
                 self.pool.note_request(index)
                 self.pool.mark_exhausted(index)
                 last_error = exc
+                log.warning(
+                    "OTCFeed: аккаунт #%d исчерпан (%s) - переключаюсь на следующий",
+                    index,
+                    str(exc)[:160],
+                )
                 nxt = self._next_account(index, tried)
                 if nxt is None:
                     # Ключи кончились - переходим на preview для этой пары.
                     self._switch_to_preview(symbol)
+                    if isinstance(exc, OtcfeedDailyRequestLimitError):
+                        raise OtcfeedDailyLimitError(
+                            f"OTCFeed: все аккаунты исчерпали дневной лимит запросов ({exc})"
+                        ) from exc
                     raise
                 index = nxt
                 continue
+            except OtcfeedRateLimitError:
+                # Минутный лимит (429 без признаков суточного): запрос учтён,
+                # ошибку пробрасываем - коллектор выждет Retry-After.
+                self.pool.note_request(index)
+                raise
             self.pool.note_request(index)
             self.pool.open_chart(index, symbol)
             self.pool.rotate_cursor(index)
@@ -383,13 +419,13 @@ class OtcfeedProvider(Provider):
             return payload
 
     def _next_account(self, index: int, tried: set[int]) -> int | None:
-        """Следующий аккаунт, у которого ещё есть дневной запас."""
+        """Следующий аккаунт, у которого ещё есть дневной запас запросов."""
         total = self.pool.count
         for offset in range(1, total + 1):
             nxt = (index + offset) % total
             if nxt in tried:
                 continue
-            if self.pool.accounts[nxt].exhausted:
+            if not self.pool.has_capacity(nxt):
                 continue
             return nxt
         return None

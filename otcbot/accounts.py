@@ -13,8 +13,11 @@
   (round-robin по кругу);
 * если все слоты заняты - работает ротация: у самого старого графика
   освобождается слот и пару забирает этот аккаунт;
-* если аккаунту пришёл HTTP 403 «daily chart limit» - аккаунт помечается
-  исчерпанным до следующих суток, сбор идёт к следующему аккаунту.
+* если аккаунту пришёл HTTP 403 «daily chart limit» или HTTP 429 «daily
+  request limit reached» - аккаунт помечается исчерпанным до следующих суток
+  (00:00 UTC), сбор идёт к следующему аккаунту;
+* расход запросов ведётся на каждый ключ и сохраняется в SQLite (meta),
+  рабочий потолок - лимит минус запас (reserve_ratio).
 
 Состояние пула сохраняется в SQLite (таблица ``meta``), поэтому после
 перезапуска на Railway лимиты не сбрасываются.
@@ -108,11 +111,13 @@ class AccountPool:
         self,
         keys: list[str] | None = None,
         charts_limit: int = DEFAULT_CHARTS_PER_ACCOUNT,
-        requests_limit: int = 2000,
+        requests_limit: int = 50,
+        reserve_ratio: float = 0.0,
     ) -> None:
         self.keys: list[str] = [str(k) for k in (keys or []) if str(k).strip()]
         self.charts_limit = max(1, int(charts_limit))
         self.requests_limit = max(1, int(requests_limit))
+        self.reserve_ratio = min(max(float(reserve_ratio), 0.0), 0.9)
         self.day: str = utc_day()
         self.accounts: list[AccountState] = [
             AccountState(index=i) for i in range(len(self.keys))
@@ -170,7 +175,9 @@ class AccountPool:
         можно снова опрашивать по ключу.
         """
         return any(
-            not acc.exhausted and len(acc.charts) < self.charts_limit
+            not acc.exhausted
+            and self._requests_left(acc) > 0
+            and len(acc.charts) < self.charts_limit
             for acc in self.accounts
         )
 
@@ -182,8 +189,22 @@ class AccountPool:
                 return acc.index
         return None
 
+    @property
+    def effective_requests_limit(self) -> int:
+        """Рабочий потолок запросов на ключ (лимит минус запас)."""
+        if self.reserve_ratio <= 0:
+            return self.requests_limit
+        return max(1, int(self.requests_limit * (1.0 - self.reserve_ratio)))
+
     def _requests_left(self, acc: AccountState) -> int:
-        return max(0, self.requests_limit - acc.requests)
+        return max(0, self.effective_requests_limit - acc.requests)
+
+    def has_capacity(self, index: int) -> bool:
+        """У аккаунта остался запас запросов и он не исчерпан."""
+        if not (0 <= index < len(self.accounts)):
+            return False
+        acc = self.accounts[index]
+        return not acc.exhausted and self._requests_left(acc) > 0
 
     def _has_slot(self, acc: AccountState) -> bool:
         return len(acc.charts) < self.charts_limit
@@ -198,22 +219,22 @@ class AccountPool:
         if not self.accounts:
             return None
         owner = self.owner_of(symbol)
-        if owner is not None:
-            acc = self.accounts[owner]
-            if not acc.exhausted:
-                return owner
-        # Круговой обход: первый аккаунт со свободным слотом.
-        total = len(self.accounts)
-        for offset in range(total):
-            idx = (self._cursor + offset) % total
-            acc = self.accounts[idx]
-            if acc.exhausted or self._requests_left(acc) <= 0:
-                continue
-            if self._has_slot(acc):
-                # Следующий круг начнётся после этого аккаунта.
-                self._cursor = (idx + 1) % total
-                return idx
-        # Слотов нет - ротация: освобождаем самый старый график.
+        if owner is not None and self.has_capacity(owner):
+            return owner
+        # Свободные слоты: берём наименее нагруженный по запросам аккаунт,
+        # чтобы 10 пар распределялись 4/3/3, а не 5/5/0.
+        with_slot = [
+            acc
+            for acc in self.accounts
+            if not acc.exhausted and self._requests_left(acc) > 0 and self._has_slot(acc)
+        ]
+        if with_slot:
+            chosen = min(with_slot, key=lambda a: (a.requests, len(a.charts), a.index))
+            if self.accounts:
+                self._cursor = (chosen.index + 1) % len(self.accounts)
+            return chosen.index
+        # Слотов нет - ротация: освобождаем самый старый график, предпочитая
+        # аккаунт с меньшим расходом запросов.
         candidates = [
             acc
             for acc in self.accounts
@@ -221,11 +242,15 @@ class AccountPool:
         ]
         if not candidates:
             return None
-        oldest = min(
+        chosen = min(
             candidates,
-            key=lambda a: (a.opened.get(a.oldest_chart() or "", 0.0), a.index),
+            key=lambda a: (
+                a.requests,
+                a.opened.get(a.oldest_chart() or "", 0.0),
+                a.index,
+            ),
         )
-        return oldest.index
+        return chosen.index
 
     def open_chart(self, index: int, symbol: str, now: float | None = None) -> None:
         """Засчитать открытый график (пару) у аккаунта.
@@ -234,6 +259,12 @@ class AccountPool:
         """
         if not (0 <= index < len(self.accounts)):
             return
+        # Пара могла остаться за прежним (исчерпанным) аккаунтом - снимаем
+        # её оттуда, чтобы владелец был один.
+        for other in self.accounts:
+            if other.index != index and symbol in other.charts:
+                other.charts.remove(symbol)
+                other.opened.pop(symbol, None)
         acc = self.accounts[index]
         if symbol in acc.charts:
             return
@@ -251,7 +282,7 @@ class AccountPool:
             self.accounts[index].requests += 1
 
     def mark_exhausted(self, index: int) -> None:
-        """Аккаунт упёрся в дневной лимит (HTTP 403 «daily chart limit»)."""
+        """Аккаунт упёрся в дневной лимит (403 графики или 429 запросы)."""
         if 0 <= index < len(self.accounts):
             self.accounts[index].exhausted = True
 
@@ -279,6 +310,7 @@ class AccountPool:
                     "symbols": list(acc.charts),
                     "requests_used": acc.requests,
                     "requests_limit": self.requests_limit,
+                    "requests_effective_limit": self.effective_requests_limit,
                     "requests_remaining": self._requests_left(acc),
                     "exhausted": acc.exhausted,
                 }
@@ -290,6 +322,7 @@ class AccountPool:
             "day": self.day,
             "charts_limit": self.charts_limit,
             "requests_limit": self.requests_limit,
+            "requests_reserve_ratio": self.reserve_ratio,
             "accounts": [acc.as_dict() for acc in self.accounts],
             "modes": dict(self.modes),
         }

@@ -26,8 +26,8 @@ log = logging.getLogger(__name__)
 WARN_RATIO = 0.8
 FREE_MONTHLY_LIMIT = 200
 
-#: Дневной лимит OTCFeed Free (запросов в сутки).
-OTCFEED_DAILY_LIMIT = 2000
+#: Дневной лимит запросов OTCFeed Free на ключ (подтверждено по /pricing и /docs).
+OTCFEED_DAILY_LIMIT = 50
 #: Лимит OTCFeed Free (запросов в минуту).
 OTCFEED_MINUTE_LIMIT = 60
 #: Доля дневного лимита, на которой опрос ставится на паузу.
@@ -183,7 +183,8 @@ class DailyQuota:
     У OTCFeed нет публичного счётчика расхода, поэтому считаем запросы сами
     и сохраняем их в базе: при перезапуске бота счётчик не сбрасывается.
 
-    * ``daily_limit`` - 2000 запросов в сутки (Free), сброс в полночь локального времени;
+    * ``daily_limit`` - суммарный дневной лимит всех ключей (Free: 50 на ключ),
+      сброс в 00:00 UTC;
     * ``pause_ratio`` - 0.9: на 90% лимита опрос ставится на паузу;
     * ``minute_limit`` - 60 запросов в минуту.
     """
@@ -206,7 +207,8 @@ class DailyQuota:
     # -- учёт -------------------------------------------------------------
     @staticmethod
     def _today(now: float | None = None) -> str:
-        return time.strftime("%Y-%m-%d", time.localtime(now if now is not None else time.time()))
+        # Сутки OTCFeed сбрасываются в 00:00 UTC.
+        return time.strftime("%Y-%m-%d", time.gmtime(now if now is not None else time.time()))
 
     def rollover(self, now: float | None = None) -> None:
         """Сбросить счётчик, если сменились сутки."""

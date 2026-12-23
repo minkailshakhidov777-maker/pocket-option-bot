@@ -22,6 +22,9 @@ import time
 from typing import Any
 
 from .accounts import MODE_KEY, MODE_PREVIEW, STATE_KEY as ACCOUNTS_STATE_KEY
+
+#: Ключ meta: время последнего опроса каждой пары (ротация OTCFeed).
+LAST_POLLED_KEY = "otcfeed_last_polled"
 from .backfill import backfill
 from .candles import CandleAggregator, pseudo_ticks_from_bars
 from .config import PROVIDER_OTCFEED, Config, db_path, load_config, signal_overrides
@@ -117,11 +120,12 @@ class Collector:
         daily: DailyQuota | None = None
         accounts = max(1, len(cfg.otcfeed_keys)) if self.is_otcfeed else 1
         if self.is_otcfeed:
-            # OTCFeed Free: 2000 запросов в сутки НА АККАУНТ, 60 в минуту.
-            # Счётчика у провайдера нет - считаем сами и останавливаемся на 90%.
-            # Глобальный предохранитель масштабируется на число аккаунтов,
-            # а фактический лимит графиков держит пул аккаунтов.
-            daily = DailyQuota(self.storage, cfg.otcfeed_daily_limit * accounts)
+            # OTCFeed Free: 50 запросов в сутки НА КЛЮЧ (сброс 00:00 UTC), 60 в
+            # минуту. Каждый ключ ведёт свой счётчик в пуле аккаунтов (с запасом
+            # reserve_ratio), а здесь - общий предохранитель на все аккаунты.
+            daily = DailyQuota(
+                self.storage, cfg.otcfeed_effective_request_limit * accounts
+            )
             await daily.restore()
             await self._restore_account_state()
         # Расход квоты: 1 запрос на цикл (M1) + редкая проверка /v1/usage.
@@ -138,15 +142,28 @@ class Collector:
             per_cycle,
             cfg.usage_check_interval_sec,
         )
+        last_polled: dict[str, float] = {}
         if self.is_otcfeed:
+            last_polled = await self._restore_last_polled()
+            budget = cfg.otcfeed_budget()
             log.warning(
-                "OTCFeed: данные с задержкой %d мин, дневной лимит %d запросов на аккаунт "
-                "(%d аккаунт(ов), лимит %d графиков/аккаунт), поток live недоступен "
-                "на бесплатном тарифе",
+                "OTCFeed: данные с задержкой %d мин, лимит %d запросов/сутки на ключ "
+                "(рабочий потолок %d, %d аккаунт(ов) = %d запросов/сутки), "
+                "лимит %d графиков/аккаунт, поток live недоступен на бесплатном тарифе; "
+                "бюджет опроса: приоритетные пары %d каждые %ds, остальные %d каждые %ds "
+                "= ~%.0f запросов/сутки (запас %.0f)",
                 cfg.data_delay_min,
-                cfg.otcfeed_daily_limit,
+                cfg.otcfeed_daily_request_limit,
+                cfg.otcfeed_effective_request_limit,
                 accounts,
+                budget["effective_limit_total"],
                 cfg.otcfeed_charts_per_account,
+                budget["priority_symbols"],
+                budget["priority_interval_sec"],
+                budget["normal_symbols"],
+                budget["normal_interval_sec"],
+                budget["planned_requests_per_day"],
+                budget["headroom"],
             )
         else:
             log.info(
@@ -188,11 +205,19 @@ class Collector:
                             continue
                     if note:
                         log.info("%s", note)
-                    for symbol in cfg.symbols:
-                        mode = self._symbol_mode(provider, symbol)
-                        if mode == MODE_PREVIEW:
-                            # Пара переведена на публичный preview-уровень.
+                    if self.is_otcfeed:
+                        preview_symbols, due_symbols = self._select_due_symbols(
+                            provider, last_polled, time.time()
+                        )
+                    else:
+                        preview_symbols, due_symbols = [], list(cfg.symbols)
+                    for symbol in preview_symbols:
+                        # Пара переведена на публичный preview-уровень.
+                        await self._poll_preview(provider, symbol)
+                    for symbol in due_symbols:
+                        if self._symbol_mode(provider, symbol) == MODE_PREVIEW:
                             await self._poll_preview(provider, symbol)
+                            last_polled[symbol] = time.time()
                             continue
                         for tf in poll_tfs:
                             if daily is not None:
@@ -200,10 +225,10 @@ class Collector:
                             try:
                                 await self._poll_once(provider, symbol, tf)
                             except OtcfeedDailyLimitError as exc:
-                                # Все аккаунты исчерпали дневной лимит графиков:
-                                # переводим пару на публичный preview-уровень.
+                                # Все аккаунты исчерпали дневной лимит (графики
+                                # или запросы): переводим пару в preview-режим.
                                 log.warning(
-                                    "дневной лимит графиков исчерпан (%s) - %s",
+                                    "дневной лимит OTCFeed исчерпан (%s) - %s",
                                     exc,
                                     symbol,
                                 )
@@ -213,7 +238,22 @@ class Collector:
                                 if self._symbol_mode(provider, symbol) == MODE_PREVIEW:
                                     await self._poll_preview(provider, symbol)
                                 break
+                        last_polled[symbol] = time.time()
+                    if self.is_otcfeed:
+                        switch_all = getattr(provider, "switch_all_to_preview", None)
+                        all_exhausted = getattr(provider, "all_accounts_exhausted", None)
+                        if switch_all is not None and all_exhausted is not None:
+                            if all_exhausted():
+                                switched = switch_all()
+                                if switched:
+                                    log.warning(
+                                        "все ключи OTCFeed исчерпаны до 00:00 UTC - "
+                                        "пары переведены в preview: %s",
+                                        ", ".join(switched),
+                                    )
                     await self._save_account_state()
+                    if self.is_otcfeed:
+                        await self._save_last_polled(last_polled)
                     await self.storage.record_health("collector", "ok", detail={"mode": "poll"})
                     await self.storage.set_meta("last_poll_ts", str(time.time()))
                     await self.storage.clear_meta("api_suspended_at")
@@ -248,6 +288,74 @@ class Collector:
                 await self._sleep(delay)
                 continue
             await self._sleep(cfg.poll_interval)
+
+    def _poll_interval_for(self, symbol: str) -> int:
+        """Интервал опроса пары: приоритетные чаще, остальные реже."""
+        cfg = self.cfg
+        if symbol in set(cfg.poll_priority_symbols()):
+            return max(1, int(cfg.otcfeed_priority_interval_sec))
+        return max(1, int(cfg.otcfeed_normal_interval_sec))
+
+    def _select_due_symbols(
+        self,
+        provider,
+        last_polled: dict[str, float],
+        now: float,
+    ) -> tuple[list[str], list[str]]:
+        """Пары к опросу в этот такт: (preview, due) для OTCFeed.
+
+        Preview-пары (без ключа) опрашиваются каждый такт, как раньше.
+        Ключевые пары - по своему интервалу: приоритетные раз в час,
+        остальные раз в 6 часов. Приоритетные идут первыми, внутри группы -
+        самые давно опрошенные.
+        """
+        cfg = self.cfg
+        priority = set(cfg.poll_priority_symbols())
+        preview: list[str] = []
+        due: list[str] = []
+        for symbol in cfg.symbols:
+            if self._symbol_mode(provider, symbol) == MODE_PREVIEW:
+                preview.append(symbol)
+                continue
+            interval = self._poll_interval_for(symbol)
+            last = last_polled.get(symbol, 0.0)
+            if now - last >= interval:
+                due.append(symbol)
+        due.sort(key=lambda s: (0 if s in priority else 1, last_polled.get(s, 0.0)))
+        return preview, due
+
+    async def _restore_last_polled(self) -> dict[str, float]:
+        """Восстановить время последнего опроса пар из базы (перезапуск)."""
+        try:
+            raw = await self.storage.get_meta(LAST_POLLED_KEY)
+        except Exception:  # pragma: no cover
+            return {}
+        if not raw:
+            return {}
+        try:
+            import json as _json
+
+            data = _json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, float] = {}
+        for key, value in data.items():
+            try:
+                out[str(key)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    async def _save_last_polled(self, last_polled: dict[str, float]) -> None:
+        """Сохранить время последнего опроса пар в базу."""
+        try:
+            import json as _json
+
+            await self.storage.set_meta(LAST_POLLED_KEY, _json.dumps(last_polled))
+        except Exception as exc:  # pragma: no cover
+            log.warning("не удалось сохранить время опроса OTCFeed: %s", exc)
 
     async def _restore_account_state(self) -> None:
         """Восстановить счётчики дневных лимитов OTCFeed из базы."""

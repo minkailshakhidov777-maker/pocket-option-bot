@@ -48,10 +48,25 @@ OTCFEED_BASE_URL = "https://otcfeed.com"
 DEFAULT_DATA_DELAY_MIN = 15
 
 #: Интервал опроса OTCFeed: чаще 5 минут бессмысленно (данные с задержкой).
+#: Это такт планировщика: каждые N секунд он проверяет, какие пары пора
+#: опросить; сам такт запросов не тратит.
 DEFAULT_OTCFEED_POLL_INTERVAL_SEC = 300
 
-#: Дневной лимит запросов OTCFeed Free.
-DEFAULT_OTCFEED_DAILY_LIMIT = 2000
+#: Дневной лимит запросов OTCFeed Free на один ключ (подтверждено по
+#: https://otcfeed.com/pricing и /docs: 50 запросов/сутки, сброс 00:00 UTC).
+DEFAULT_OTCFEED_DAILY_REQUEST_LIMIT = 50
+
+#: Старое имя (совместимость): лимит запросов, а не графиков.
+DEFAULT_OTCFEED_DAILY_LIMIT = DEFAULT_OTCFEED_DAILY_REQUEST_LIMIT
+
+#: Доля дневного лимита, которая остаётся как запас на служебные запросы
+#: (/v1/symbols) и повторы. 0.1 -> рабочий потолок 45 запросов из 50 на ключ.
+DEFAULT_OTCFEED_REQUEST_RESERVE_RATIO = 0.1
+
+#: Ротация пар: приоритетные пары опрашиваются чаще остальных.
+DEFAULT_OTCFEED_PRIORITY_INTERVAL_SEC = 3600
+DEFAULT_OTCFEED_NORMAL_INTERVAL_SEC = 21600
+DEFAULT_OTCFEED_PRIORITY_COUNT = 3
 
 #: Дневной лимит графиков (пар) на один аккаунт OTCFeed Free.
 DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT = 5
@@ -145,7 +160,14 @@ class Config:
     otcfeed_charts_per_account: int = DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT
     otcfeed_base_url: str = OTCFEED_BASE_URL
     otcfeed_poll_interval_sec: int = DEFAULT_OTCFEED_POLL_INTERVAL_SEC
-    otcfeed_daily_limit: int = DEFAULT_OTCFEED_DAILY_LIMIT
+    # Дневной лимит запросов на один ключ OTCFeed Free (50/сутки).
+    otcfeed_daily_request_limit: int = DEFAULT_OTCFEED_DAILY_REQUEST_LIMIT
+    # Доля лимита, оставляемая в запасе (0.1 -> потолок 45 из 50).
+    otcfeed_request_reserve_ratio: float = DEFAULT_OTCFEED_REQUEST_RESERVE_RATIO
+    # Приоритетные пары (опрашиваются чаще); по умолчанию первые 3 из SYMBOLS.
+    otcfeed_priority_symbols: list[str] = field(default_factory=list)
+    otcfeed_priority_interval_sec: int = DEFAULT_OTCFEED_PRIORITY_INTERVAL_SEC
+    otcfeed_normal_interval_sec: int = DEFAULT_OTCFEED_NORMAL_INTERVAL_SEC
     # Режим preview: брать публичные данные провайдера (без ключа), когда
     # дневной лимит графиков исчерпан. 1 - включён (по умолчанию).
     otcfeed_preview: bool = True
@@ -188,6 +210,54 @@ class Config:
         # поэтому смещение обнуляем - иначе задержка считалась бы неверно.
         if self.provider == PROVIDER_OTCFEED and self.utc_offset == OTC_UTC_OFFSET:
             self.utc_offset = 0
+
+    @property
+    def otcfeed_daily_limit(self) -> int:
+        """Совместимый синоним дневного лимита запросов на ключ."""
+        return int(self.otcfeed_daily_request_limit)
+
+    @property
+    def otcfeed_effective_request_limit(self) -> int:
+        """Рабочий потолок запросов на ключ с учётом запаса."""
+        limit = max(1, int(self.otcfeed_daily_request_limit))
+        reserve = min(max(float(self.otcfeed_request_reserve_ratio), 0.0), 0.9)
+        return max(1, int(limit * (1.0 - reserve)))
+
+    def poll_priority_symbols(self) -> list[str]:
+        """Приоритетные пары для частого опроса (подмножество ``symbols``)."""
+        configured = [s for s in self.otcfeed_priority_symbols if s in self.symbols]
+        if configured:
+            return configured
+        return list(self.symbols[:DEFAULT_OTCFEED_PRIORITY_COUNT])
+
+    def otcfeed_budget(self) -> dict[str, float | int]:
+        """Оценка суточного бюджета опроса OTCFeed при текущих настройках.
+
+        Считает восстановление (один запрос на пару) и плановые опросы
+        приоритетных и обычных пар. Не учитывает preview-режим (он без ключа).
+        """
+        priority = self.poll_priority_symbols()
+        priority_set = set(priority)
+        normal = [s for s in self.symbols if s not in priority_set]
+        p_int = max(1, int(self.otcfeed_priority_interval_sec))
+        n_int = max(1, int(self.otcfeed_normal_interval_sec))
+        priority_day = len(priority) * (86400.0 / p_int + 1.0)
+        normal_day = len(normal) * (86400.0 / n_int + 1.0)
+        planned = priority_day + normal_day
+        accounts = max(1, min(int(self.otcfeed_accounts), MAX_OTCFEED_ACCOUNTS))
+        per_key_cap = self.otcfeed_effective_request_limit
+        return {
+            "symbols": len(self.symbols),
+            "priority_symbols": len(priority),
+            "normal_symbols": len(normal),
+            "priority_interval_sec": p_int,
+            "normal_interval_sec": n_int,
+            "planned_requests_per_day": round(planned, 1),
+            "accounts": accounts,
+            "effective_limit_per_key": per_key_cap,
+            "effective_limit_total": per_key_cap * accounts,
+            "headroom": round(per_key_cap * accounts - planned, 1),
+        }
 
     @property
     def active_api_key(self) -> str | None:
@@ -302,12 +372,21 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     accounts = max(1, min(accounts, MAX_OTCFEED_ACCOUNTS, len(otcfeed_keys) or 1))
     if not symbols and provider == PROVIDER_OTCFEED:
         symbols = list(DEFAULT_OTCFEED_SYMBOLS[: accounts * DEFAULT_OTCFEED_CHARTS_PER_ACCOUNT])
+    chosen_symbols = symbols or ["EURUSD_otc"]
+    priority_symbols = _env_list("OTCFEED_PRIORITY_SYMBOLS", ())
+    if not priority_symbols:
+        priority_symbols = chosen_symbols[:DEFAULT_OTCFEED_PRIORITY_COUNT]
+    # Новое имя OTCFEED_DAILY_REQUEST_LIMIT важнее старого OTCFEED_DAILY_LIMIT.
+    request_limit = _env_int(
+        "OTCFEED_DAILY_REQUEST_LIMIT",
+        _env_int("OTCFEED_DAILY_LIMIT", DEFAULT_OTCFEED_DAILY_REQUEST_LIMIT),
+    )
     return Config(
         api_key=os.getenv("OTCHARTS_API_KEY") or None,
         telegram_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
         db_path=os.getenv("DB_PATH") or "data/otcbot.sqlite3",
         venue=os.getenv("VENUE") or "otc",
-        symbols=symbols or ["EURUSD_otc"],
+        symbols=chosen_symbols,
         mode=mode,
         mode_explicit=mode_explicit,
         live_mode=live_mode,
@@ -332,7 +411,17 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         otcfeed_poll_interval_sec=_env_int(
             "OTCFEED_POLL_INTERVAL_SEC", DEFAULT_OTCFEED_POLL_INTERVAL_SEC
         ),
-        otcfeed_daily_limit=_env_int("OTCFEED_DAILY_LIMIT", DEFAULT_OTCFEED_DAILY_LIMIT),
+        otcfeed_daily_request_limit=request_limit,
+        otcfeed_request_reserve_ratio=_env_float(
+            "OTCFEED_REQUEST_RESERVE_RATIO", DEFAULT_OTCFEED_REQUEST_RESERVE_RATIO
+        ),
+        otcfeed_priority_symbols=priority_symbols,
+        otcfeed_priority_interval_sec=_env_int(
+            "OTCFEED_PRIORITY_INTERVAL_SEC", DEFAULT_OTCFEED_PRIORITY_INTERVAL_SEC
+        ),
+        otcfeed_normal_interval_sec=_env_int(
+            "OTCFEED_NORMAL_INTERVAL_SEC", DEFAULT_OTCFEED_NORMAL_INTERVAL_SEC
+        ),
         otcfeed_preview=(os.getenv("OTCFEED_PREVIEW") or "1").strip().lower()
         not in ("0", "false", "no", "off"),
         data_delay_min=_env_int("DATA_DELAY_MIN", DEFAULT_DATA_DELAY_MIN),
